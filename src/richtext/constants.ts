@@ -22,9 +22,9 @@ export const RICHTEXT_DEFAULTS = {
   textCase: 'none' as const,
   textDecoration: 'none' as const,
   
-  // 间距（与 Leafer Text 默认值对齐）
+  // 间距（与 Leafer Text 默认值完全一致）
   letterSpacing: 0,
-  lineHeight: { type: 'percent' as const, value: 1.5 },
+  lineHeight: { type: 'percent' as const, value: 1.5 },  // 1.5 × fontSize
   
   // 换行与溢出
   textWrap: 'normal' as const,

@@ -801,8 +801,39 @@ export class RichText extends UI {
       y += lineHeightValue
     }
     
+    // 垂直对齐（与 Leafer layoutText 一致）
+    this._applyVerticalAlign()
+    
     // 应用文本对齐（调整字符 x 坐标）
     this._applyTextAlignToMetrics()
+  }
+  
+  private _applyVerticalAlign(): void {
+    if (!this._lineMetrics.length) return
+    const va = this.verticalAlign || 'top'
+    if (va === 'top') return
+    
+    const padding = this._parsePadding(this.padding)
+    const containerHeight = !this.autoHeight && this.height
+      ? Math.abs(this.height) - padding.top - padding.bottom
+      : 0
+    if (containerHeight <= 0) return
+    
+    const lastLine = this._lineMetrics[this._lineMetrics.length - 1]
+    const realHeight = lastLine.y + lastLine.height
+    
+    let offsetY = 0
+    if (va === 'middle') {
+      offsetY = (containerHeight - realHeight) / 2
+    } else if (va === 'bottom') {
+      offsetY = containerHeight - realHeight
+    }
+    
+    if (offsetY !== 0) {
+      for (const line of this._lineMetrics) {
+        line.y += offsetY
+      }
+    }
   }
   
   /**
@@ -834,26 +865,33 @@ export class RichText extends UI {
   }
   
   /**
-   * 解析 lineHeight / letterSpacing — 与 Leafer UnitConvert.number 完全一致：
-   *   纯数字 → 直接当 px 返回
-   *   {type:'percent', value} → value * percentRefer(fontSize)
-   *   其他对象 → value 当 px
+   * 解析 letterSpacing — 与 Leafer UnitConvert.number 一致：
+   *   纯数字 → px
+   *   {type:'percent', value} → value × fontSize
    */
-  private _unitToNumber(value: number | IUnitData | undefined, percentRefer: number): number {
-    if (value == null) return 0
-    if (typeof value === 'number') return value
-    if (typeof value === 'object' && value.type === 'percent') {
-      return value.value * percentRefer
-    }
-    return (value as IUnitData).value ?? 0
-  }
-  
-  private _parseLineHeight(lineHeight: number | IUnitData, fontSize: number): number {
-    return this._unitToNumber(lineHeight, fontSize) || fontSize
-  }
-  
   private _parseLetterSpacing(letterSpacing: number | IUnitData | undefined, fontSize: number): number {
-    return this._unitToNumber(letterSpacing, fontSize)
+    if (letterSpacing == null) return 0
+    if (typeof letterSpacing === 'number') return letterSpacing
+    if (typeof letterSpacing === 'object' && letterSpacing.type === 'percent') {
+      return letterSpacing.value * fontSize
+    }
+    return (letterSpacing as IUnitData).value ?? 0
+  }
+  
+  /**
+   * 解析 lineHeight — 与 Leafer UnitConvert.number(lineHeight, fontSize) 完全一致：
+   *   纯数字 → 直接当 px
+   *   {type:'percent', value} → value × fontSize
+   *   其他对象 → value 当 px
+   * 默认值 {type:'percent', value:1.5} 即 1.5×fontSize
+   */
+  private _parseLineHeight(lineHeight: number | IUnitData, fontSize: number): number {
+    if (typeof lineHeight === 'number') return lineHeight || fontSize
+    if (typeof lineHeight === 'object') {
+      if (lineHeight.type === 'percent') return (lineHeight.value * fontSize) || fontSize
+      return lineHeight.value || fontSize
+    }
+    return fontSize
   }
   
   private _getTextBounds(): { width: number; height: number } {
@@ -1258,6 +1296,7 @@ export class RichText extends UI {
         const dashPattern = (style as any).dashPattern as number[] | undefined
         const dashOffset = (style as any).dashOffset as number | undefined
         const fillStyle = this._getFillStyle(ctx, style.fill, gradientBounds)
+        const hasStroke = stroke && strokeWidth > 0 && !(Array.isArray(stroke) && stroke.length === 0)
         
         ctx.font = buildFontString(
           style.fontSize!,
@@ -1266,7 +1305,7 @@ export class RichText extends UI {
           style.italic
         )
         
-        if (stroke && strokeWidth > 0) {
+        if (hasStroke) {
           if (strokeAlign === 'inside') {
             ctx.fillStyle = fillStyle
             ctx.fillText(displayChar, finalX, finalY)
@@ -1607,7 +1646,13 @@ export class RichText extends UI {
     }
   }
   
+  private _hasValidStroke(): boolean {
+    const s = this.stroke
+    return !!(s && !(Array.isArray(s) && s.length === 0))
+  }
+  
   private _getStrokeExpand(): number {
+    if (!this._hasValidStroke()) return 0
     const width = this.strokeWidth || 0
     if (!width) return 0
     const align = this.strokeAlign || 'outside'

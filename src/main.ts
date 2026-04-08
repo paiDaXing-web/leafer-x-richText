@@ -547,7 +547,8 @@ letterSpacingInput.addEventListener('input', () => {
 lineHeightInput.addEventListener('input', () => {
   const rt = getCurrentRichText()
   if (!rt) return
-  rt.lineHeight = { type: 'percent', value: parseFloat(lineHeightInput.value) || 1.5 }
+  const v = parseFloat(lineHeightInput.value) || 1.5
+  rt.lineHeight = { type: 'percent', value: v }
   updatePanelFromRichText(rt)
   refocusTextarea()
 })
