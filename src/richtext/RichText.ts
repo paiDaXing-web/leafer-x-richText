@@ -220,6 +220,18 @@ export class RichText extends UI {
   // 保存原始 draggable 状态（进入编辑时临时禁用）
   private _savedDraggable: boolean | IAxis | undefined
   
+  /** 点击属性面板时置位，避免 hidden textarea blur 后抢回焦点导致 select 无法展开 */
+  private _panelMouseDown = false
+  
+  private _onDocMouseDownCaptureForPanel = (e: MouseEvent) => {
+    const t = e.target as HTMLElement | null
+    if (t?.closest?.('[data-rt-panel]') || t?.closest?.('.panel')) {
+      this._panelMouseDown = true
+    } else {
+      this._panelMouseDown = false
+    }
+  }
+  
   constructor(data?: IRichTextInputData) {
     super(data)
     
@@ -248,9 +260,21 @@ export class RichText extends UI {
     
     // 绑定事件
     this._bindEvents()
+    
+    // 与 Leafer Text 一致：确保首次渲染时 renderBounds 被正确计算
+    this.__layout.renderChanged || this.__layout.renderChange()
   }
   
   // ============ Leafer 生命周期方法 ============
+  
+  /**
+   * renderSpread 控制 Leafer 是否调用 __updateRenderBounds。
+   * 必须返回正值，否则 renderBounds 被重置为 boxBounds，溢出文本被裁剪且拖动留残影。
+   */
+  __updateRenderSpread(): number {
+    const shadowExpand = this._getContentShadowExpand()
+    return Math.max(shadowExpand, 1)
+  }
   
   /**
    * 计算边界（必须实现）
@@ -322,19 +346,26 @@ export class RichText extends UI {
     const { renderBounds, boxBounds } = this.__layout
     if (!renderBounds) return
     
-    // 基础边界：textOverflow='show' 时用内容边界，否则用 boxBounds
-    const baseBounds = this.textOverflow === 'show'
-      ? this._getContentRenderBounds()
-      : boxBounds
-    
-    // 阴影扩展：无论 textOverflow 如何，renderBounds 必须包含阴影
-    // 与 Leafer 官方 Text 一致：阴影不受 textOverflow 影响
+    // 阴影扩展
     const shadowExpand = this._getContentShadowExpand()
     
-    renderBounds.x = baseBounds.x - shadowExpand
-    renderBounds.y = baseBounds.y - shadowExpand
-    renderBounds.width = baseBounds.width + shadowExpand * 2
-    renderBounds.height = baseBounds.height + shadowExpand * 2
+    if (this.textOverflow === 'show') {
+      // textOverflow='show'：renderBounds = union(boxBounds, contentBounds) + shadow
+      const content = this._getContentRenderBounds()
+      const minX = Math.min(boxBounds.x, content.x)
+      const minY = Math.min(boxBounds.y, content.y)
+      const maxX = Math.max(boxBounds.x + boxBounds.width, content.x + content.width)
+      const maxY = Math.max(boxBounds.y + boxBounds.height, content.y + content.height)
+      renderBounds.x = minX - shadowExpand
+      renderBounds.y = minY - shadowExpand
+      renderBounds.width = (maxX - minX) + shadowExpand * 2
+      renderBounds.height = (maxY - minY) + shadowExpand * 2
+    } else {
+      renderBounds.x = boxBounds.x - shadowExpand
+      renderBounds.y = boxBounds.y - shadowExpand
+      renderBounds.width = boxBounds.width + shadowExpand * 2
+      renderBounds.height = boxBounds.height + shadowExpand * 2
+    }
     
     this._updateFlipRenderFlag()
     
@@ -669,8 +700,8 @@ export class RichText extends UI {
           charItalic
         )
         
-        // 检查是否需要换行
-        if (currentWidth + charWidth > maxWidth - indent && currentLine.length > 0) {
+        // 检查是否需要换行（charWidth 含 letterSpacing，与 Leafer 一致）
+        if (currentWidth + charWidth + charLetterSpacing > maxWidth - indent && currentLine.length > 0) {
           if (this.textWrap === 'break' || this.textWrap === 'normal') {
             // 强制断词换行（normal 不在空格处提前断行）
             lines.push(currentLine)
@@ -720,42 +751,8 @@ export class RichText extends UI {
     return null
   }
   
-  /**
-   * 使用指定样式估算字符宽度
-   */
-  private _estimateCharWidthWithStyle(char: string, style: ICharStyle | null): number {
-    const fontSize = style?.fontSize || this.fontSize
-    const fontFamily = style?.fontFamily || this.fontFamily
-    const fontWeight = style?.fontWeight || this.fontWeight
-    const italic = style?.italic || this.italic
-    
-    const width = measureTextWidth(
-      this._measureCtx,
-      char,
-      fontSize,
-      fontFamily,
-      fontWeight,
-      italic
-    )
-    
-    const letterSpacing = this._parseLetterSpacing(
-      style?.letterSpacing || this.letterSpacing,
-      fontSize
-    )
-    
-    return width + letterSpacing
-  }
-  
-  /**
-   * 查找行中最后一个空格的索引
-   */
-  private _findLastSpace(line: string[]): number {
-    for (let i = line.length - 1; i >= 0; i--) {
-      if (RE_WORD_BOUNDARY.test(line[i])) {
-        return i
-      }
-    }
-    return -1
+  private _isParagraphStart(lineIdx: number): boolean {
+    return lineIdx > 0 && this._paragraphEndLines.has(lineIdx - 1)
   }
   
   private _measureText(): void {
@@ -767,8 +764,8 @@ export class RichText extends UI {
       const line = this._lines[lineIdx]
       const chars: ICharMetrics[] = []
       
-      // 首行缩进（仅第一行或每段第一行）
-      let x = lineIdx === 0 || (lineIdx > 0 && this._lines[lineIdx - 1].length === 0) 
+      // 首行缩进（仅第一行或段首行，与 Leafer paraStart 一致）
+      let x = lineIdx === 0 || this._isParagraphStart(lineIdx)
         ? this.paraIndent 
         : 0
       
@@ -792,26 +789,16 @@ export class RichText extends UI {
         x += width + letterSpacing
       }
       
-      // Figma 标准：行高基于行内最大字号
-      const maxFontSize = chars.length > 0 
-        ? Math.max(...chars.map(c => c.style.fontSize!))
-        : this.fontSize
+      // 行高用元素级 fontSize 计算（与 Leafer 一致）
+      const lineHeightValue = this._parseLineHeight(this.lineHeight, this.fontSize)
       
-      // 计算行高（lineHeight 乘以最大字号）
-      const lineHeightValue = this._parseLineHeight(this.lineHeight, maxFontSize)
-      
-      // Figma 行为：lineHeight 包含了字符本身高度 + 上下间距
-      // lineHeight = fontSize * ratio (如 fontSize=20, ratio=1.5, lineHeight=30)
-      // 上下间距总和 = lineHeight - fontSize = 10
-      // 分配：上间距和下间距可以不对称，但这里简化为对称分配
-      
-      this._lineMetrics.push({ chars, y, height: lineHeightValue })
-      
-      // 段落间距（空行后添加）
-      y += lineHeightValue
-      if (line.length === 0 && lineIdx < this._lines.length - 1) {
+      // 段落间距：在段首行之前加（与 Leafer 一致：先 starY += paraSpacing 再 row.y = starY）
+      if (lineIdx > 0 && this._isParagraphStart(lineIdx)) {
         y += this.paraSpacing
       }
+      
+      this._lineMetrics.push({ chars, y, height: lineHeightValue })
+      y += lineHeightValue
     }
     
     // 应用文本对齐（调整字符 x 坐标）
@@ -847,30 +834,26 @@ export class RichText extends UI {
   }
   
   /**
-   * 解析 lineHeight（数字或百分比）
+   * 解析 lineHeight / letterSpacing — 与 Leafer UnitConvert.number 完全一致：
+   *   纯数字 → 直接当 px 返回
+   *   {type:'percent', value} → value * percentRefer(fontSize)
+   *   其他对象 → value 当 px
    */
-  private _parseLineHeight(lineHeight: number | IUnitData, fontSize: number): number {
-    if (typeof lineHeight === 'number') {
-      return fontSize * lineHeight
+  private _unitToNumber(value: number | IUnitData | undefined, percentRefer: number): number {
+    if (value == null) return 0
+    if (typeof value === 'number') return value
+    if (typeof value === 'object' && value.type === 'percent') {
+      return value.value * percentRefer
     }
-    if (lineHeight.type === 'percent') {
-      return fontSize * lineHeight.value
-    }
-    return lineHeight.value // px
+    return (value as IUnitData).value ?? 0
   }
   
-  /**
-   * 解析 letterSpacing（数字或百分比）
-   */
+  private _parseLineHeight(lineHeight: number | IUnitData, fontSize: number): number {
+    return this._unitToNumber(lineHeight, fontSize) || fontSize
+  }
+  
   private _parseLetterSpacing(letterSpacing: number | IUnitData | undefined, fontSize: number): number {
-    if (!letterSpacing) return 0
-    if (typeof letterSpacing === 'number') {
-      return letterSpacing
-    }
-    if (letterSpacing.type === 'percent') {
-      return fontSize * letterSpacing.value
-    }
-    return letterSpacing.value // px
+    return this._unitToNumber(letterSpacing, fontSize)
   }
   
   private _getTextBounds(): { width: number; height: number } {
@@ -879,7 +862,7 @@ export class RichText extends UI {
     const strokeExpand = this._getStrokeExpand()
     
     if (!this._lineMetrics.length) {
-      const baseHeight = this.fontSize * (typeof this.lineHeight === 'number' ? this.lineHeight : RICHTEXT_DEFAULTS.lineHeight)
+      const baseHeight = this._parseLineHeight(this.lineHeight, this.fontSize)
       const baseWidth = this.autoWidth ? 100 : (layoutWidth || 100)
       return { 
         width: baseWidth + padding.left + padding.right + strokeExpand * 2, 
@@ -903,11 +886,13 @@ export class RichText extends UI {
       ? contentWidth 
       : Math.max(contentWidth, layoutWidth)
     
-    const totalHeight = this._lineMetrics.reduce((sum, line) => sum + line.height, 0)
+    // 用最后一行的 y + height 计算总高度（包含 paraSpacing）
+    const lastLine = this._lineMetrics[this._lineMetrics.length - 1]
+    const totalHeight = lastLine ? lastLine.y + lastLine.height : 0
     
     return { 
       width: finalWidth + padding.left + padding.right + strokeExpand * 2 || 100, 
-      height: totalHeight + padding.top + padding.bottom + strokeExpand * 2 || this.fontSize * RICHTEXT_DEFAULTS.lineHeight 
+      height: totalHeight + padding.top + padding.bottom + strokeExpand * 2 || this._parseLineHeight(this.lineHeight, this.fontSize)
     }
   }
   
@@ -1164,16 +1149,12 @@ export class RichText extends UI {
     }
     
     // 绘制所有文字到 canvas 外面（y - bigOffset）
+    // Leafer 公式: baseLine = lineHeight - (lineHeight - fontSize * 0.7) / 2
+    const __lineHeight = this._parseLineHeight(this.lineHeight, this.fontSize)
+    const __baseLineOffset = __lineHeight - (__lineHeight - this.fontSize * 0.7) / 2
     for (let lineIdx = 0; lineIdx < this._lineMetrics.length; lineIdx++) {
       const line = this._lineMetrics[lineIdx]
-      
-      const maxFontSize = line.chars.length > 0
-        ? Math.max(...line.chars.map(c => c.style.fontSize!))
-        : this.fontSize
-      const leading = line.height - maxFontSize
-      const topSpacing = leading / 2
-      const ascent = maxFontSize * 0.85
-      const baseline = line.y + topSpacing + ascent
+      const baseline = line.y + __baseLineOffset
       
       for (let charIdx = 0; charIdx < line.chars.length; charIdx++) {
         const char = line.chars[charIdx]
@@ -1189,7 +1170,7 @@ export class RichText extends UI {
           style.fontWeight,
           style.italic
         )
-        offCtx.fillStyle = color  // 用阴影色（原始文字不可见，无所谓颜色）
+        offCtx.fillStyle = color
         offCtx.fillText(displayChar, finalX, finalY)
       }
     }
@@ -1219,18 +1200,13 @@ export class RichText extends UI {
    * 在 clip 区域内调用
    */
   private _drawTextContent(ctx: CanvasRenderingContext2D, padding: { top: number; right: number; bottom: number; left: number }, gradientBounds: any): void {
+    // Leafer 公式: baseLine = lineHeight - (lineHeight - fontSize * 0.7) / 2
+    const __lineHeight = this._parseLineHeight(this.lineHeight, this.fontSize)
+    const __baseLineOffset = __lineHeight - (__lineHeight - this.fontSize * 0.7) / 2
+    
     for (let lineIdx = 0; lineIdx < this._lineMetrics.length; lineIdx++) {
       const line = this._lineMetrics[lineIdx]
-      
-      // ✅ Figma 标准：计算行的统一基线位置（所有字符共享，无论字号大小）
-      const maxFontSize = line.chars.length > 0
-        ? Math.max(...line.chars.map(c => c.style.fontSize!))
-        : this.fontSize
-      
-      const leading = line.height - maxFontSize
-      const topSpacing = leading / 2
-      const ascent = maxFontSize * 0.85
-      const baseline = line.y + topSpacing + ascent
+      const baseline = line.y + __baseLineOffset
       
       // 调试模式：绘制基线和行框
       if (this.debugMode) {
@@ -1246,12 +1222,6 @@ export class RichText extends UI {
         ctx.moveTo(padding.left, baseline + padding.top)
         ctx.lineTo(padding.left + 500, baseline + padding.top)
         ctx.stroke()
-        
-        ctx.fillStyle = 'rgba(255, 255, 0, 0.2)'
-        ctx.fillRect(padding.left, line.y + padding.top, 10, topSpacing)
-        
-        ctx.fillStyle = 'rgba(0, 255, 255, 0.2)'
-        ctx.fillRect(padding.left, line.y + topSpacing + padding.top, 10, ascent)
         
         ctx.restore()
       }
@@ -1733,20 +1703,19 @@ export class RichText extends UI {
     const height = Math.ceil(lineHeight + pad * 2)
     const shadowCtx = this._getShadowContext(width, height)
     if (!shadowCtx) return
-    
+
     shadowCtx.clearRect(0, 0, width, height)
     shadowCtx.save()
     shadowCtx.font = font
     shadowCtx.textBaseline = 'alphabetic'
-    
+
     const baselineOffset = finalY - lineTop
     const baseX = pad
     const baseY = pad + baselineOffset
-    
+
     // 1) 先绘制文字遮罩（spread > 0 时缩小遮罩，让内阴影扩展更多）
     shadowCtx.fillStyle = '#ffffff'
     if (spread > 0) {
-      // 内阴影 spread：缩小遮罩文字，阴影向内扩展
       shadowCtx.strokeStyle = '#ffffff'
       shadowCtx.lineWidth = spread * 2
       shadowCtx.lineJoin = 'round'
@@ -2205,6 +2174,8 @@ export class RichText extends UI {
     
     document.body.appendChild(textarea)
     
+    document.addEventListener('mousedown', this._onDocMouseDownCaptureForPanel, true)
+    
     // 事件监听
     textarea.addEventListener('input', this._onInput.bind(this))
     textarea.addEventListener('keydown', this._onKeyDown.bind(this))
@@ -2221,19 +2192,34 @@ export class RichText extends UI {
       this._onInput(true)
       this._compositionSnapshotRecorded = false
     })
-    textarea.addEventListener('blur', () => {
-      // blur 时不退出编辑，只重新聚焦；退出由 Editor.closeInnerEditor() 或 ESC 控制
-      // 退出编辑由 Editor.closeInnerEditor() 或 ESC 键控制
+    textarea.addEventListener('blur', (e: FocusEvent) => {
+      // 焦点已移到属性面板内（含 select），不要抢回
+      const related = e.relatedTarget as HTMLElement | null
+      if (
+        related &&
+        (related.closest?.('[data-rt-panel]') || related.closest?.('.panel'))
+      ) {
+        return
+      }
       setTimeout(() => {
         if (!this.isEditing) return
         if (!this._hiddenTextarea) return
         
+        // mousedown 已在面板上时，部分浏览器 blur 时 relatedTarget 仍为空，用此标志兜底
+        if (this._panelMouseDown) {
+          this._panelMouseDown = false
+          return
+        }
+        
         const activeEl = document.activeElement as HTMLElement | null
         if (!activeEl || activeEl === this._hiddenTextarea) return
         
-        // 若用户正在操作面板输入控件，避免抢焦点
-        const inPanel = activeEl.closest?.('[data-rt-panel]') || activeEl.closest?.('.panel')
-        const isTextEntry = activeEl.tagName === 'INPUT' || activeEl.tagName === 'SELECT' || activeEl.tagName === 'TEXTAREA'
+        const inPanel =
+          activeEl.closest?.('[data-rt-panel]') || activeEl.closest?.('.panel')
+        const isTextEntry =
+          activeEl.tagName === 'INPUT' ||
+          activeEl.tagName === 'SELECT' ||
+          activeEl.tagName === 'TEXTAREA'
         if (inPanel && isTextEntry) return
         
         this._hiddenTextarea?.focus()
@@ -2253,6 +2239,8 @@ export class RichText extends UI {
   }
   
   private _destroyHiddenTextarea(): void {
+    document.removeEventListener('mousedown', this._onDocMouseDownCaptureForPanel, true)
+    this._panelMouseDown = false
     if (this._hiddenTextarea) {
       this._hiddenTextarea.blur()
       this._hiddenTextarea.remove()

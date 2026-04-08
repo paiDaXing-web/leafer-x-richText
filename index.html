@@ -110,7 +110,7 @@
     <div class="canvas-container">
       <div id="canvas"></div>
     </div>
-    <div class="panel">
+    <div class="panel" data-rt-panel>
       <h2>IText 属性面板</h2>
       
       <div class="info">
@@ -131,6 +131,21 @@
       <div class="control-group">
         <label>字体</label>
         <input type="text" id="fontFamily" value="Arial" placeholder="输入字体名称，如 PingFang SC">
+      </div>
+
+      <div class="control-group">
+        <label>字重（可选中部分文字逐字设置）</label>
+        <select id="rt-font-weight">
+          <option value="thin">Thin (100)</option>
+          <option value="extra-light">Extra Light (200)</option>
+          <option value="light">Light (300)</option>
+          <option value="normal" selected>Normal (400)</option>
+          <option value="medium">Medium (500)</option>
+          <option value="semi-bold">Semi Bold (600)</option>
+          <option value="bold">Bold (700)</option>
+          <option value="extra-bold">Extra Bold (800)</option>
+          <option value="black">Black (900)</option>
+        </select>
       </div>
 
       <div class="control-group">

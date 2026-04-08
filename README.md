@@ -16,7 +16,7 @@ Leafer 富文本插件：支持按字符设置样式的可编辑文本元素，�
 #### 字符级样式（可对选中文字单独设置）
 - **基础样式**：`fontSize`, `fontFamily`, `fontWeight`, `fill`（纯色/渐变）, `stroke`（描边）, `strokeWidth`, `italic`
 - **文本格式**：`textCase`（大小写转换）, `textDecoration`（下划线/删除线）
-- **字间距**：`letterSpacing`（支持数字或百分比）
+- **字间距**：`letterSpacing`（`number` 为像素；`IUnitData` 中 `percent` 为相对**元素 `fontSize`** 的倍数，语义与 Leafer `Text` 的 `UnitConvert.number` 一致）
 - **背景**：`textBackgroundColor`
 
 #### 阴影效果（对齐 Leafer 官方 Text 实现）
@@ -27,15 +27,15 @@ Leafer 富文本插件：支持按字符设置样式的可编辑文本元素，�
 - `spread` 以文本框中心为原点整体缩放（与 Leafer 官方 `getShadowTransform` 一致）
 
 #### 段落属性（作用于整个元素）
-- **行高**：`lineHeight`（支持数字或百分比，默认 1.5）
+- **行高**：`lineHeight`（默认 `{ type: 'percent', value: 1.5 }`，与 Leafer `Text` 一致；详见下文「行高、字间距与 Leafer 对齐」）
 - **对齐**：`textAlign`（左/中/右/两端对齐）, `verticalAlign`（垂直对齐）
 - **内边距**：`padding`（支持单值或四值数组 [上,右,下,左]）
 - **换行**：`textWrap`（normal/none/break），`textOverflow`（溢出处理）
-- **段落间距**：`paraIndent`（首行缩进）, `paraSpacing`（段落间距）
+- **段落**：`paraIndent`（段首行缩进，按 `\n` 分段后的段首行）, `paraSpacing`（**新段首行前**追加的间距，与 Leafer `paraStart` 行为一致，非“仅空行”才加）
 - **自动尺寸**：`autoWidth`（自动宽度）, `autoHeight`（自动高度）, `autoSizeAlign`
 
 ### 高级排版特性
-- ✅ **基线对齐**：同一行中不同字号的字符正确对齐在同一基线上
+- ✅ **行框与基线**：行高、字符垂直位置与 Leafer 原生 `Text` 对齐（同一套基线公式，参照元素 `fontSize`）；在逐字编辑、同行多字号的情况下，面板里填写的 `lineHeight` / `letterSpacing` 仍与原生文本一致
 - ✅ **两端对齐**：自动调整字符间距填满整行（支持 justify/both 等模式）
 - ✅ **自动换行**：固定宽度下按单词边界或强制断词换行
 - ✅ **自动宽高**：默认宽高随内容自动调整，支持切换为固定尺寸
@@ -94,7 +94,7 @@ const fixedWidthText = new RichText({
   autoHeight: true,  // 高度自动
   textWrap: 'normal', // 启用换行
   textAlign: 'justify', // 两端对齐
-  lineHeight: 1.8,
+  lineHeight: { type: 'percent', value: 1.8 }, // 1.8× 元素 fontSize，与 Leafer 一致
   padding: 15
 })
 
@@ -121,6 +121,10 @@ app.tree.add(styledText)
 - **双击**文本：进入编辑模式，可输入、选区、设置样式
 - **点击画布空白**：退出编辑
 - **ESC**：退出编辑
+
+### 自定义属性面板（焦点）
+
+编辑时使用隐藏 `textarea` 承接输入。若在页面上自建样式面板（含 `<select>`、`<input>` 等），请给面板根节点加上 `data-rt-panel`（或 `class="panel"`，与 Demo 一致），避免点击控件时焦点被抢回画布导致下拉框等无法操作。交互结束后可调用实例上的 `refocus()` 将焦点收回编辑框。
 
 ## 使用说明
 
@@ -265,15 +269,30 @@ const justified = new RichText({
   width: 400,
   autoWidth: false,
   textAlign: 'justify',  // 两端对齐
-  lineHeight: 1.8,
+  lineHeight: { type: 'percent', value: 1.8 },
   padding: [10, 20, 10, 20],
   styleRanges: [
     { start: 0, end: 2, fontSize: 32 },  // 大字号
     { start: 2, end: 4, fontSize: 16 }   // 小字号
   ]
-  // 不同字号会自动基线对齐，字符间距自动调整填满整行
+  // justify 下非段末行会拉开字距填满行宽；行高/基线与 Leafer Text 数值一致
 })
 ```
+
+### 行高、字间距与 Leafer `Text` 对齐
+
+RichText 在**逐字测量与绘制**的前提下，对段落级 `lineHeight`、`letterSpacing` 采用与 Leafer 相同的单位规则（等价于 `UnitConvert.number(..., fontSize)`）：
+
+| 写法 | 含义 |
+|------|------|
+| **纯数字** | 像素（px），例如 `lineHeight: 32` 表示行高 32px，`letterSpacing: 2` 表示字间距 2px |
+| **`{ type: 'percent', value }`** | 倍数 × **元素** `fontSize`，例如 `{ type: 'percent', value: 1.5 }` 表示行高为 `1.5 × fontSize`（Leafer `Text` 默认即如此） |
+| **`{ type: 'px', value }`** | 显式像素 |
+| **字符级 `letterSpacing`** | `percent` 的参照为**该字符样式**的 `fontSize`（若未设则回落到元素 `fontSize`） |
+
+**注意**：若希望与 Leafer 面板里常见的「行高倍数」一致，应使用 `{ type: 'percent', value: 1.5 }`，而不是写 `lineHeight: 1.5`（后者在 Leafer 与本插件中均表示 **1.5px** 行高）。
+
+**段落间距 `paraSpacing`**：在由 `\n` 开始的新段的第一行之前插入额外垂直间距（首行除外），与 Leafer 布局里 `row.paraStart` 一致。
 
 ### 与 Leafer Editor 配合
 
@@ -316,7 +335,7 @@ install()  // 仅当未通过主入口 "leafer-x-richText" 引入时需调用
 |------|------|--------|------|
 | `fontSize` | `number` | `16` | 字号 |
 | `fontFamily` | `string` | `'Arial, sans-serif'` | 字体 |
-| `fontWeight` | `IFontWeight` | `'normal'` | 字重（normal/bold/100-900） |
+| `fontWeight` | `IRichTextFontWeight` | `'normal'` | 字重：Leafer 的 `normal`/`bold`/数值 + 命名字符串（如 `thin`、`medium`、`semi-bold`、`black` 等），与原生 `Text` 映射一致 |
 | `fill` | `IFill` | `'#000000'` | 填充色（纯色/渐变/图像） |
 | `stroke` | `IStroke` | `undefined` | 描边（纯色/渐变/图案/多描边） |
 | `strokeWidth` | `number` | `0` | 描边宽度 |
@@ -330,18 +349,18 @@ install()  // 仅当未通过主入口 "leafer-x-richText" 引入时需调用
 | `italic` | `boolean` | `false` | 是否斜体 |
 | `textCase` | `ITextCase` | `'none'` | 大小写（none/upper/lower/title） |
 | `textDecoration` | `ITextDecoration` | `'none'` | 装饰线（none/under/delete/under-delete） |
-| `letterSpacing` | `number \| IUnitData` | `0` | 字间距 |
+| `letterSpacing` | `number \| IUnitData` | `0` | 字间距（纯数字=px；`percent` 相对元素 `fontSize`，见上文） |
 
 **段落属性（作用于整个元素）**
 
 | 属性 | 类型 | 默认值 | 说明 |
 |------|------|--------|------|
-| `lineHeight` | `number \| IUnitData` | `1.5` | 行高（数字或 {type:'percent', value:1.5}） |
+| `lineHeight` | `number \| IUnitData` | `{ type: 'percent', value: 1.5 }` | 行高：纯数字=px；`percent` 为 × 元素 `fontSize`（与 Leafer 默认一致） |
 | `textAlign` | `ITextAlign` | `'left'` | 水平对齐（left/center/right/justify/both） |
 | `verticalAlign` | `IVerticalAlign` | `'top'` | 垂直对齐（top/middle/bottom） |
 | `padding` | `number \| number[]` | `0` | 内边距（单值或 [上,右,下,左]） |
 | `paraIndent` | `number` | `0` | 段落首行缩进 |
-| `paraSpacing` | `number` | `0` | 段落间距 |
+| `paraSpacing` | `number` | `0` | 新段首行前追加的垂直间距（`\n` 分段后与 Leafer `paraStart` 一致） |
 | `textWrap` | `ITextWrap` | `'normal'` | 换行规则（normal/none/break） |
 | `textOverflow` | `IOverflow \| string` | `'show'` | 溢出处理（show/hide/自定义省略符） |
 | `autoSizeAlign` | `boolean` | `true` | 自动尺寸时是否对齐 |
@@ -384,7 +403,7 @@ interface IStyleRange {
   // 基础样式
   fontSize?: number
   fontFamily?: string
-  fontWeight?: IFontWeight
+  fontWeight?: IRichTextFontWeight
   fill?: IFill
   stroke?: IStroke
   strokeWidth?: number
@@ -428,13 +447,13 @@ interface ICharStyle {
   dashOffset?: number
   fontSize?: number
   fontFamily?: string
-  fontWeight?: IFontWeight
+  fontWeight?: IRichTextFontWeight
   italic?: boolean
   
   // 文本格式
   textCase?: ITextCase           // 大小写：none/upper/lower/title
   textDecoration?: ITextDecoration  // 装饰线：none/under/delete/under-delete
-  letterSpacing?: number | IUnitData  // 字间距
+  letterSpacing?: number | IUnitData  // 字间距（单位规则见「行高、字间距与 Leafer 对齐」）
   textBackgroundColor?: string
 
   // 阴影效果
@@ -450,6 +469,12 @@ interface ICharStyle {
 #### 类型定义
 
 ```ts
+// 富文本字重（在 Leafer IFontWeight 基础上增加 CSS 风格命名字符串，便于与面板 / Figma 习惯一致）
+type IFontWeightString =
+  | 'thin' | 'extra-light' | 'light' | 'normal' | 'medium'
+  | 'semi-bold' | 'bold' | 'extra-bold' | 'black'
+type IRichTextFontWeight = IFontWeight | IFontWeightString
+
 // 大小写
 type ITextCase = 'title' | 'upper' | 'lower' | 'none'
 

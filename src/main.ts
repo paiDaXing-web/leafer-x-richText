@@ -1,8 +1,8 @@
 // 主入口 - RichText Demo
 import { App } from 'leafer-ui'
 import { EditorEvent, InnerEditorEvent } from '@leafer-in/editor'
-import { RichText } from './richtext'
-import type { ICharStyle } from './richtext'
+import { RichText, fontWeightToPanelValue } from './richtext'
+import type { ICharStyle, IFontWeightString } from './richtext'
 // RichTextEditor 会在 import richtext 时自动注册
 
 // 创建应用（启用编辑器）
@@ -52,7 +52,7 @@ const richtext = new RichText({
   autoHeight: true,
   
   // 其他属性
-  lineHeight: 1.8,
+  lineHeight: { type: 'percent', value: 1.8 },
   letterSpacing: 1,
   textAlign: 'left',
   padding: 15,
@@ -174,6 +174,7 @@ setTimeout(() => {
 // 获取面板元素
 const fontSizeInput = document.getElementById('fontSize') as HTMLInputElement
 const fontFamilyInput = document.getElementById('fontFamily') as HTMLInputElement
+const fontWeightSelect = document.getElementById('rt-font-weight') as HTMLSelectElement
 const fillInput = document.getElementById('fill') as HTMLInputElement
 const strokeColorInput = document.getElementById('strokeColor') as HTMLInputElement
 const strokeWidthInput = document.getElementById('strokeWidth') as HTMLInputElement
@@ -230,6 +231,15 @@ function getSolidColor(paint: any, fallback = '#000000'): string {
   return fallback
 }
 
+function setFontWeightSelectValue(
+  select: HTMLSelectElement,
+  weight: string | number | undefined | null
+): void {
+  const v = fontWeightToPanelValue(weight)
+  const ok = Array.from(select.options).some(o => o.value === v)
+  select.value = ok ? v : 'normal'
+}
+
 function colorToHex(color: any, fallback = '#000000'): string {
   if (!color) return fallback
   if (typeof color === 'string') return color
@@ -261,11 +271,12 @@ function buildShadowFromPanel(kind: 'outer' | 'inner'): any | undefined {
 }
 
 function updatePanelFromRichText(rt: RichText | null): void {
-  if (!fontSizeInput || !fillInput || !fontFamilyInput || !strokeColorInput || !strokeWidthInput) return
+  if (!fontSizeInput || !fillInput || !fontFamilyInput || !fontWeightSelect || !strokeColorInput || !strokeWidthInput) return
   if (!rt) {
     fontSizeInput.value = '24'
     fillInput.value = '#333333'
     fontFamilyInput.value = 'Arial'
+    fontWeightSelect.value = 'normal'
     strokeColorInput.value = '#000000'
     strokeWidthInput.value = '0'
     strokeAlignSelect.value = 'outside'
@@ -288,7 +299,7 @@ function updatePanelFromRichText(rt: RichText | null): void {
     innerShadowSpread.value = '0'
     innerShadowBlend.value = ''
     letterSpacingInput.value = '0'
-    lineHeightInput.value = '1.5'
+    lineHeightInput.value = '1.5' // 显示值是倍数
     textAlignSelect.value = 'left'
     textCaseSelect.value = 'none'
     paddingInput.value = '0'
@@ -317,6 +328,7 @@ function updatePanelFromRichText(rt: RichText | null): void {
   fontSizeInput.value = String(s.fontSize ?? rt.fontSize ?? 24)
   fillInput.value = getSolidColor(s.fill ?? rt.fill ?? '#333').slice(0, 7)
   fontFamilyInput.value = (s.fontFamily ?? rt.fontFamily ?? 'Arial') as string
+  setFontWeightSelectValue(fontWeightSelect, s.fontWeight ?? rt.fontWeight)
   strokeColorInput.value = getSolidColor((s as any).stroke ?? (rt as any).stroke ?? '#000').slice(0, 7)
   strokeWidthInput.value = String((s as any).strokeWidth ?? (rt as any).strokeWidth ?? 0)
   strokeAlignSelect.value = String((s as any).strokeAlign ?? (rt as any).strokeAlign ?? 'outside')
@@ -369,7 +381,13 @@ function updatePanelFromRichText(rt: RichText | null): void {
   
   // 样式按钮
   const styleObj = s as ICharStyle
-  if (btnBold) btnBold.classList.toggle('active', styleObj.fontWeight === 'bold')
+  const fw = styleObj.fontWeight
+  if (btnBold) {
+    btnBold.classList.toggle(
+      'active',
+      fw === 'bold' || fw === 700 || String(fw) === '700'
+    )
+  }
   if (btnItalic) btnItalic.classList.toggle('active', !!styleObj.italic)
   if (btnUnderline) btnUnderline.classList.toggle('active', !!styleObj.underline)
   if (btnStrike) btnStrike.classList.toggle('active', !!styleObj.linethrough)
@@ -405,6 +423,11 @@ fontSizeInput.addEventListener('input', () => {
 
 fontFamilyInput.addEventListener('input', () => {
   applyStyle({ fontFamily: fontFamilyInput.value })
+  refocusTextarea()
+})
+
+fontWeightSelect.addEventListener('change', () => {
+  applyStyle({ fontWeight: fontWeightSelect.value as IFontWeightString })
   refocusTextarea()
 })
 
@@ -482,7 +505,8 @@ btnBold.addEventListener('click', () => {
   const rt = getCurrentRichText()
   if (!rt) return
   const s = getCurrentStyleForPanel(rt)
-  const isBold = s?.fontWeight === 'bold'
+  const fw = s?.fontWeight
+  const isBold = fw === 'bold' || fw === 700 || String(fw) === '700'
   applyStyle({ fontWeight: isBold ? 'normal' : 'bold' })
   refocusTextarea()
 })
@@ -523,8 +547,7 @@ letterSpacingInput.addEventListener('input', () => {
 lineHeightInput.addEventListener('input', () => {
   const rt = getCurrentRichText()
   if (!rt) return
-  // lineHeight 是段落属性，应用到整个元素
-  rt.lineHeight = parseFloat(lineHeightInput.value)
+  rt.lineHeight = { type: 'percent', value: parseFloat(lineHeightInput.value) || 1.5 }
   updatePanelFromRichText(rt)
   refocusTextarea()
 })
@@ -631,8 +654,11 @@ function refocusTextarea() {
   const rt = getCurrentRichText()
   if (!rt?.isEditing) return
   const activeEl = document.activeElement as HTMLElement | null
-  const inPanel = activeEl?.closest?.('.panel')
-  const isTextEntry = activeEl?.tagName === 'INPUT' || activeEl?.tagName === 'SELECT' || activeEl?.tagName === 'TEXTAREA'
+  const inPanel = activeEl?.closest?.('[data-rt-panel]') || activeEl?.closest?.('.panel')
+  const isTextEntry =
+    activeEl?.tagName === 'INPUT' ||
+    activeEl?.tagName === 'SELECT' ||
+    activeEl?.tagName === 'TEXTAREA'
   if (inPanel && isTextEntry) return
   setTimeout(() => rt.refocus(), 50)
 }
@@ -688,10 +714,10 @@ btnAddText.addEventListener('click', () => {
     autoHeight: true,  // 高度自动
     
     // 段落属性
-    lineHeight: 1.8,
+    lineHeight: { type: 'percent', value: 1.8 },
     textAlign: 'left',
     padding: 15,
-    textWrap: 'normal',  // 启用自动换行
+    textWrap: 'normal',
     
     // 字符级样式（测试不同字号的换行）
     styleRanges: [

@@ -1,7 +1,19 @@
 // RichText 插件导出
 export { RichText } from './RichText'
 export { RichTextEditor } from './RichTextEditor'
-export type { IRichTextInputData, ICharStyle, IStyleRange } from './types'
+export type {
+  IRichTextInputData,
+  ICharStyle,
+  IStyleRange,
+  IFontWeightString,
+  IRichTextFontWeight
+} from './types'
+export {
+  FONT_WEIGHT_STRING_VALUES,
+  resolveFontWeightForCanvas,
+  numericFontWeightToNamed,
+  fontWeightToPanelValue
+} from './utils'
 
 import { Plugin } from 'leafer-ui'
 Plugin.add('RichTextEditor', 'editor')

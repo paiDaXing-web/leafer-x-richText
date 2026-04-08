@@ -1,5 +1,94 @@
 // RichText 工具函数
 
+import type { IFontWeightString } from './types'
+
+/** 所有命名字重（下拉、校验用） */
+export const FONT_WEIGHT_STRING_VALUES: readonly IFontWeightString[] = [
+  'thin',
+  'extra-light',
+  'light',
+  'normal',
+  'medium',
+  'semi-bold',
+  'bold',
+  'extra-bold',
+  'black'
+] as const
+
+// 与 Leafer TextData 内置的 fontWeightMap 保持一致
+const NAMED_TO_CANVAS: Record<IFontWeightString, number> = {
+  thin: 100,
+  'extra-light': 200,
+  light: 300,
+  normal: 400,
+  medium: 500,
+  'semi-bold': 600,
+  bold: 700,
+  'extra-bold': 800,
+  black: 900
+}
+
+const NUMERIC_TO_NAMED: Record<number, IFontWeightString> = {
+  100: 'thin',
+  200: 'extra-light',
+  300: 'light',
+  400: 'normal',
+  500: 'medium',
+  600: 'semi-bold',
+  700: 'bold',
+  800: 'extra-bold',
+  900: 'black'
+}
+
+/**
+ * 将存储的字重转为 Canvas font 可用的值
+ * 命名字重严格对齐 Leafer 的 fontWeightMap（thin→100, bold→700 等）
+ */
+export function resolveFontWeightForCanvas(
+  fontWeight: string | number | undefined | null
+): string | number | undefined {
+  if (fontWeight == null || fontWeight === '') return undefined
+  if (typeof fontWeight === 'number') {
+    return Number.isFinite(fontWeight) ? fontWeight : undefined
+  }
+
+  const raw = String(fontWeight).trim()
+  if (raw === 'inherit') return undefined
+
+  if (raw in NAMED_TO_CANVAS) {
+    return NAMED_TO_CANVAS[raw as IFontWeightString]
+  }
+
+  if (raw === 'bolder' || raw === 'lighter') return raw
+
+  if (/^\d+$/.test(raw)) {
+    const n = parseInt(raw, 10)
+    if (n >= 1 && n <= 1000) return n
+  }
+
+  return raw
+}
+
+/** 数值字重 → 命名字符串（用于面板回显，仅标准 100 步进） */
+export function numericFontWeightToNamed(n: number): IFontWeightString | null {
+  return NUMERIC_TO_NAMED[n] ?? null
+}
+
+/** 任意字重 → 面板下拉 value（命名字符串或数字字符串） */
+export function fontWeightToPanelValue(
+  fontWeight: string | number | undefined | null
+): string {
+  if (fontWeight == null || fontWeight === '') return 'normal'
+  if (typeof fontWeight === 'number') {
+    const named = numericFontWeightToNamed(fontWeight)
+    return named ?? String(fontWeight)
+  }
+  const s = String(fontWeight).trim()
+  if ((FONT_WEIGHT_STRING_VALUES as readonly string[]).includes(s)) return s
+  if (/^\d+$/.test(s)) return s
+  return 'normal'
+}
+
 /**
  * 将字符串分割为 grapheme 数组（处理表情等复杂字符）
  */
@@ -25,7 +114,9 @@ export function buildFontString(
   fontWeight: string | number | undefined = 'normal',
   italic: boolean = false
 ): string {
-  const weight = fontWeight === 'normal' || !fontWeight ? '' : `${fontWeight} `
+  const resolved = resolveFontWeightForCanvas(fontWeight)
+  const weight =
+    resolved === undefined ? '' : `${resolved} `
   const style = italic ? 'italic ' : ''
   return `${style}${weight}${fontSize}px ${fontFamily}`
 }

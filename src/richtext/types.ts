@@ -15,6 +15,23 @@ import type {
   IFill
 } from 'leafer-ui'
 
+/**
+ * 命名字重（与 OpenType/CSS 常用数值对应，可存于 styleRanges / 逐字样式）
+ */
+export type IFontWeightString =
+  | 'thin' // 100
+  | 'extra-light' // 200
+  | 'light' // 300
+  | 'normal' // 400
+  | 'medium' // 500
+  | 'semi-bold' // 600
+  | 'bold' // 700
+  | 'extra-bold' // 800
+  | 'black' // 900
+
+/** RichText 元素与字符级字重（Leafer 原有 + 上列命名字符串） */
+export type IRichTextFontWeight = IFontWeight | IFontWeightString
+
 // 重新导出类型供外部使用
 export type {
   ITextCase,
@@ -47,7 +64,7 @@ export interface ICharStyle {
   innerShadow?: any
   fontSize?: number
   fontFamily?: string
-  fontWeight?: IFontWeight
+  fontWeight?: IRichTextFontWeight
   italic?: boolean
   
   // 文本格式
@@ -93,7 +110,7 @@ export interface IRichTextInputData extends IUIInputData {
   // 基础字符样式
   fontSize?: number
   fontFamily?: string
-  fontWeight?: IFontWeight
+  fontWeight?: IRichTextFontWeight
   fill?: any  // 与 Leafer 对齐，避免 IUIData 类型冲突
   stroke?: any
   strokeWidth?: number
@@ -162,7 +179,7 @@ export interface IRichTextData extends Omit<IUIData, 'fill' | 'stroke' | 'letter
   // 基础字符样式
   fontSize?: number
   fontFamily?: string
-  fontWeight?: IFontWeight
+  fontWeight?: IRichTextFontWeight
   fill?: any  // 与 Leafer 对齐，避免 IUIData 类型冲突
   stroke?: any
   strokeWidth?: number
@@ -228,7 +245,7 @@ export interface IStyleRange {
   // 基础样式
   fontSize?: number
   fontFamily?: string
-  fontWeight?: IFontWeight
+  fontWeight?: IRichTextFontWeight
   fill?: IFill
   stroke?: any
   strokeWidth?: number
