@@ -979,10 +979,13 @@ export class RichText extends UI {
     
     for (let lineIndex = 0; lineIndex < this._lines.length; lineIndex++) {
       const lineLength = this._lines[lineIndex].length
-      if (index <= charCount + lineLength) {
+      const hasNewline = !!this._lineHasNewline[lineIndex]
+      
+      // 软换行（无 \n）：边界位置属于下一行首字符，用严格 <
+      // 硬换行（有 \n）：边界位置是行尾（\n 前），用 <=
+      if (hasNewline ? (index <= charCount + lineLength) : (index < charCount + lineLength)) {
         return { lineIndex, charIndex: index - charCount }
       }
-      const hasNewline = !!this._lineHasNewline[lineIndex]
       charCount += lineLength + (hasNewline ? 1 : 0)
     }
     
