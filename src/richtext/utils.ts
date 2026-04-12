@@ -105,6 +105,61 @@ export function graphemeSplit(text: string): string[] {
   return Array.from(text)
 }
 
+const GENERIC_FONT_FAMILIES = new Set([
+  'serif',
+  'sans-serif',
+  'monospace',
+  'cursive',
+  'fantasy',
+  'system-ui',
+  'ui-serif',
+  'ui-sans-serif',
+  'ui-monospace',
+  'emoji',
+  'math',
+  'fangsong',
+  'caption',
+  'icon'
+])
+
+function quoteFontFamilyToken(token: string): string {
+  const trimmed = token.trim()
+  if (!trimmed) return ''
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"))
+  ) {
+    return trimmed
+  }
+
+  const lower = trimmed.toLowerCase()
+  if (GENERIC_FONT_FAMILIES.has(lower)) return trimmed
+
+  // Canvas font shorthand requires quoting family names with spaces,
+  // punctuation, leading digits, or non-identifier characters.
+  if (/^[A-Za-z_-][A-Za-z0-9_-]*$/.test(trimmed)) return trimmed
+
+  return `"${trimmed.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`
+}
+
+export function normalizeFontFamilyForCanvas(fontFamily?: string): string {
+  const raw = (fontFamily || '').trim()
+  if (!raw) return 'sans-serif'
+
+  const families = raw
+    .split(',')
+    .map(quoteFontFamilyToken)
+    .filter(Boolean)
+
+  const hasGeneric = families.some(item =>
+    GENERIC_FONT_FAMILIES.has(item.replace(/^['"]|['"]$/g, '').toLowerCase())
+  )
+
+  if (!hasGeneric) families.push('sans-serif')
+
+  return families.join(', ')
+}
+
 /**
  * 构建字体字符串
  */
@@ -118,7 +173,8 @@ export function buildFontString(
   const weight =
     resolved === undefined ? '' : `${resolved} `
   const style = italic ? 'italic ' : ''
-  return `${style}${weight}${fontSize}px ${fontFamily}`
+  const family = normalizeFontFamilyForCanvas(fontFamily)
+  return `${style}${weight}${fontSize}px ${family}`
 }
 
 /**
