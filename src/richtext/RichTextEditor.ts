@@ -34,10 +34,10 @@ export class RichTextEditor extends InnerEditor {
     
     // ✅ 方案2：锁定元素（防止 Editor 处理移动/缩放）
     // 保存原始 locked 状态
-    if (!this._savedEditorConfig.locked) {
-      this._savedEditorConfig.locked = (richtext as any).locked
-    }
-    ;(richtext as any).locked = true  // 临时锁定
+    // if (!this._savedEditorConfig.locked) {
+    //   this._savedEditorConfig.locked = (richtext as any).locked
+    // }
+    // ;(richtext as any).locked = true  // 临时锁定
     
     // ✅ 方案3：临时禁用 Editor 的键盘事件处理器
     if ((editor as any).keyEvent) {
@@ -123,9 +123,9 @@ export class RichTextEditor extends InnerEditor {
       editor.config.hotkey = this._savedEditorConfig.hotkey
       
       // 恢复 locked 状态
-      if (this._savedEditorConfig.locked !== undefined) {
-        (richtext as any).locked = this._savedEditorConfig.locked
-      }
+      // if (this._savedEditorConfig.locked !== undefined) {
+      //   (richtext as any).locked = this._savedEditorConfig.locked
+      // }
       
       // 恢复键盘事件处理器
       if (this._savedEditorConfig.keyEvent && (editor as any).keyEvent) {
