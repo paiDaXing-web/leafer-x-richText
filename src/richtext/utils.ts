@@ -160,6 +160,15 @@ export function normalizeFontFamilyForCanvas(fontFamily?: string): string {
   return families.join(', ')
 }
 
+// 与 Leafer TextConvert 的 After 类标点保持一致，用于中文排版避免闭合标点出现在行首。
+const LANG_AFTER_CHARS = '》）」〉』〗】〕｝┐＞’”！？，、。：；‰'
+const AFTER_CHARS = `>)]}%!?,.:;'"${LANG_AFTER_CHARS}`
+const AFTER_CHAR_SET = new Set(Array.from(AFTER_CHARS))
+
+export function isLeaferAfterChar(char: string): boolean {
+  return AFTER_CHAR_SET.has(char)
+}
+
 /**
  * 构建字体字符串
  */

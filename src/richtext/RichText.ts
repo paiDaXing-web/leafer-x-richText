@@ -24,7 +24,7 @@ import type {
   IStyleRange
 } from './types'
 import { RICHTEXT_DEFAULTS, RE_WORD_BOUNDARY } from './constants'
-import { graphemeSplit, buildFontString, measureTextWidth } from './utils'
+import { graphemeSplit, buildFontString, measureTextWidth, isLeaferAfterChar } from './utils'
 import { EditingManager } from './EditingManager'
 
 @registerUI()
@@ -701,23 +701,22 @@ export class RichText extends UI {
         )
         
         // 检查是否需要换行（charWidth 含 letterSpacing，与 Leafer 一致）
-        if (currentWidth + charWidth + charLetterSpacing > maxWidth - indent && currentLine.length > 0) {
-          if (this.textWrap === 'break' || this.textWrap === 'normal') {
-            // 强制断词换行（normal 不在空格处提前断行）
-            lines.push(currentLine)
-            this._lineHasNewline.push(false)
-            currentLine = [char]
-            currentWidth = charWidth + charLetterSpacing
+        const charAdvance = charWidth + charLetterSpacing
+        const shouldWrap = currentWidth + charAdvance > maxWidth - indent && currentLine.length > 0
+        if (shouldWrap) {
+          if (this.textWrap === 'normal' && isLeaferAfterChar(char)) {
+            // 中文排版：闭合标点跟随上一行，避免 “，。！？）】” 等打头。
+            currentLine.push(char)
+            currentWidth += charAdvance
           } else {
-            // 兜底：按宽度强制断行
             lines.push(currentLine)
             this._lineHasNewline.push(false)
             currentLine = [char]
-            currentWidth = charWidth + charLetterSpacing
+            currentWidth = charAdvance
           }
         } else {
           currentLine.push(char)
-          currentWidth += charWidth + charLetterSpacing
+          currentWidth += charAdvance
         }
         
         linearCharIndex++
