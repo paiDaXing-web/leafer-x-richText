@@ -99,7 +99,22 @@ export interface ILineMetrics {
   chars: ICharMetrics[]
   y: number
   height: number
+  /** 相对行顶部的基线偏移（按行内最大字号计算） */
+  baseline: number
+  /** 行内最大字号（用于行盒与基线计算） */
+  maxFontSize: number
+  /** 段首缩进（空行光标定位需要） */
+  indent: number
+  /** 水平对齐偏移（已计入 chars[].x，空行光标/选区需要单独使用） */
+  alignOffset: number
 }
+
+/**
+ * 光标亲和性：
+ * downstream = 倾向下一行行首（默认）
+ * upstream   = 倾向本行行尾（软换行行尾、End 键）
+ */
+export type ICaretAffinity = 'downstream' | 'upstream'
 
 /**
  * RichText 输入数据

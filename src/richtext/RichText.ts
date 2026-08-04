@@ -23,9 +23,54 @@ import type {
   ICursorLocation, 
   IStyleRange
 } from './types'
-import { RICHTEXT_DEFAULTS, RE_WORD_BOUNDARY } from './constants'
+import { RICHTEXT_DEFAULTS, RE_WORD_BOUNDARY, RE_PUNCTUATION, RE_CJK } from './constants'
 import { graphemeSplit, buildFontString, measureTextWidth, isLeaferAfterChar } from './utils'
 import { EditingManager } from './EditingManager'
+
+/** 撤销栈快照 */
+interface IRichTextSnapshot {
+  text: string
+  styles: StyleMap
+  selection: [number, number]
+  time: number
+  /** 'input' 表示由连续键入产生，可与后续键入合并 */
+  kind: 'input' | 'other'
+}
+
+/** 撤销栈上限，避免长时间编辑内存无界增长 */
+const UNDO_STACK_LIMIT = 200
+/** 连续输入合并窗口（ms） */
+const UNDO_COALESCE_MS = 600
+
+/** 稳定序列化（对象 key 排序），用于样式比较 */
+function stableStringify(value: any): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value) ?? 'undefined'
+  if (Array.isArray(value)) return `[${value.map(stableStringify).join(',')}]`
+  const keys = Object.keys(value).sort()
+  return `{${keys.map(key => `${key}:${stableStringify(value[key])}`).join(',')}}`
+}
+
+/** setFullTextStyles 中已同步到元素级属性的 key（字符级覆盖需要清除） */
+const ELEMENT_MIRRORED_STYLE_KEYS = new Set([
+  'fontSize',
+  'fontFamily',
+  'fontWeight',
+  'fill',
+  'stroke',
+  'strokeWidth',
+  'strokeAlign',
+  'strokeWidthFixed',
+  'strokeCap',
+  'strokeJoin',
+  'dashPattern',
+  'dashOffset',
+  'shadow',
+  'innerShadow',
+  'italic',
+  'textCase',
+  'textDecoration',
+  'letterSpacing'
+])
 
 @registerUI()
 export class RichText extends UI {
@@ -200,16 +245,24 @@ export class RichText extends UI {
   // 选区锚点（用于 Shift 扩展选区）
   private _selectionAnchor: number | null = null
   private _isMouseDown = false
+
+  /** 光标亲和性：true 表示光标停在软换行行尾而不是下一行行首 */
+  private _caretUpstream = false
+  /** 上下移动时记忆的目标 x（列），避免经过短行后列位丢失 */
+  private _goalX: number | null = null
   
   // 记录双击位置（用于 Editor 触发 enterEditing 时定位光标）
   private _pendingCursorPosition: number | null = null
   
   // Undo/Redo
-  private _undoStack: Array<{ text: string; styles: StyleMap; selection: [number, number] }> = []
-  private _redoStack: Array<{ text: string; styles: StyleMap; selection: [number, number] }> = []
-  
+  private _undoStack: IRichTextSnapshot[] = []
+  private _redoStack: IRichTextSnapshot[] = []
+
   // 待应用的线性样式（文本变化过程中的临时存储）
   private _pendingLinearStyles: Map<number, ICharStyle> | null = null
+
+  /** 撤销恢复期间跳过 2D→线性 样式迁移（快照坐标已与恢复后的分行一致） */
+  private _skipStyleMigration = false
   
   // 标记：避免循环更新
   private _isUpdatingBounds = false
@@ -282,39 +335,43 @@ export class RichText extends UI {
   __updateBoxBounds(): void {
     if (this._isUpdatingBounds) return
     this._isUpdatingBounds = true
-    
-    this._updateGraphemes()
-    this._measureText()
-    
-    const box = this.__layout.boxBounds
-    const computed = this._getTextBounds()
-    
-    // 宽度：autoWidth 时使用计算值，否则优先使用设置值
-    let width = this.autoWidth || !this.width || this.width <= 0
-      ? computed.width
-      : Math.abs(this.width)
-    
-    // 高度：autoHeight 时使用计算值，否则优先使用设置值
-    let height = this.autoHeight || !this.height || this.height <= 0
-      ? computed.height
-      : Math.abs(this.height)
-    
-    // ✅ 关键：自动宽高模式下，实时更新 width/height 属性值
-    // 这样切换为固定宽高时，值不会丢失
-    if (this.autoWidth && computed.width > 0 && this.width !== computed.width) {
-      this.__.width = computed.width  // 直接设置到数据层，避免触发 boxChange
+
+    // ⚠️ 必须 try/finally：中途抛异常若不复位标记，元素将永久不再重新布局
+    try {
+      this._updateGraphemes()
+      this._measureText()
+
+      const box = this.__layout.boxBounds
+      const computed = this._getTextBounds()
+
+      // 宽度：autoWidth 时使用计算值，否则优先使用设置值
+      const width = this.autoWidth || !this.width || this.width <= 0
+        ? computed.width
+        : Math.abs(this.width)
+
+      // 高度：autoHeight 时使用计算值，否则优先使用设置值
+      const height = this.autoHeight || !this.height || this.height <= 0
+        ? computed.height
+        : Math.abs(this.height)
+
+      // ✅ 关键：自动宽高模式下，实时更新 width/height 属性值
+      // 这样切换为固定宽高时，值不会丢失
+      if (this.autoWidth && computed.width > 0 && this.width !== computed.width) {
+        this.__.width = computed.width  // 直接设置到数据层，避免触发 boxChange
+      }
+      if (this.autoHeight && computed.height > 0 && this.height !== computed.height) {
+        this.__.height = computed.height
+      }
+
+      box.x = 0
+      box.y = 0
+      box.width = width
+      box.height = height
+
+      this._updateFlipRenderFlag()
+    } finally {
+      this._isUpdatingBounds = false
     }
-    if (this.autoHeight && computed.height > 0 && this.height !== computed.height) {
-      this.__.height = computed.height
-    }
-    
-    box.x = 0
-    box.y = 0
-    box.width = width
-    box.height = height
-    
-    this._updateFlipRenderFlag()
-    this._isUpdatingBounds = false
   }
 
   // 当用户拖拽改变尺寸时，自动尺寸应切换为固定尺寸
@@ -553,31 +610,28 @@ export class RichText extends UI {
   
   private _updateGraphemes(): void {
     const text = String(this.text || '')
-    const oldGraphemes = this._graphemes
     this._graphemes = graphemeSplit(text)
-    
+
     // ⚠️ 关键：在重新分行前，确保样式为线性格式
     // 避免换行导致样式丢失（行号/列号会变化）
     const hadStyles = this._styles.size > 0
-    
-    // 情况1：文本长度未变（只是宽度/换行规则变化）→ 保存现有样式
-    if (hadStyles && oldGraphemes.length === this._graphemes.length) {
-      // 只在没有 pendingLinearStyles 时才保存（避免覆盖已迁移的样式）
-      if (!this._pendingLinearStyles) {
-        this._pendingLinearStyles = this._convertStylesToLinear()
-      }
+
+    // 撤销恢复期间：快照的 2D 坐标与恢复后的分行一致，不能做迁移
+    if (this._skipStyleMigration) {
+      this._pendingLinearStyles = null
+      this._lines = this._splitLines()
+      return
     }
-    
-    // 情况2：没有 pendingLinearStyles，但有现有样式 → 转换以便换行计算
-    // （这种情况一般不会出现，因为文本变化时已经通过 _shiftStylesBeforeTextChange 设置了）
+
+    // 文本长度未变（只是宽度/换行规则变化）或有存量样式 → 先转成线性索引再重排
     if (!this._pendingLinearStyles && hadStyles) {
       this._pendingLinearStyles = this._convertStylesToLinear()
     }
-    
+
     // 重新分行（可能改变行号/列号）
     // _splitLinesWithWrap 会使用 _pendingLinearStyles 来获取字符样式
     this._lines = this._splitLines()
-    
+
     // 应用样式（转换为新的 2D 坐标）
     if (this._pendingLinearStyles) {
       this._applyPendingStyles()
@@ -671,15 +725,16 @@ export class RichText extends UI {
       
       let currentLine: string[] = []
       let currentWidth = 0
-      
-      // 首行缩进
-      const indent = paraIdx === 0 || (paraIdx > 0 && paragraphs[paraIdx - 1].length === 0) 
-        ? this.paraIndent 
-        : 0
-      
+      const paraStartLineIndex = lines.length
+
+      // 首行缩进（与 _measureText 的 _isParagraphStart 口径一致：每个段落首行都缩进）
+      // 仅作用于段落第一行，续行不缩进
+      const indent = this.paraIndent
+      let isFirstLineOfPara = true
+
       for (let i = 0; i < para.length; i++) {
         const char = para[i]
-        
+
         // ✅ 关键修复：使用字符实际样式的字号来估算宽度
         const charStyle = this._getStyleAtLinearIndex(linearCharIndex)
         const charFontSize = charStyle?.fontSize || this.fontSize
@@ -687,22 +742,30 @@ export class RichText extends UI {
         const charFontWeight = charStyle?.fontWeight || this.fontWeight
         const charItalic = charStyle?.italic || this.italic
         const charLetterSpacing = this._parseLetterSpacing(
-          charStyle?.letterSpacing || this.letterSpacing, 
+          charStyle?.letterSpacing ?? this.letterSpacing,
           charFontSize
         )
-        
+
+        // 与绘制/测量保持一致：textCase 会改变字形宽度
+        const displayChar = this._applyTextCase(
+          char,
+          charStyle?.textCase ?? this.textCase,
+          this._isWordStartInLine(para, i)
+        )
+
         const charWidth = measureTextWidth(
           this._measureCtx,
-          char,
+          displayChar,
           charFontSize,
           charFontFamily,
           charFontWeight,
           charItalic
         )
-        
+
         // 检查是否需要换行（charWidth 含 letterSpacing，与 Leafer 一致）
         const charAdvance = charWidth + charLetterSpacing
-        const shouldWrap = currentWidth + charAdvance > maxWidth - indent && currentLine.length > 0
+        const availableWidth = maxWidth - (isFirstLineOfPara ? indent : 0)
+        const shouldWrap = currentWidth + charAdvance > availableWidth && currentLine.length > 0
         if (shouldWrap) {
           if (this.textWrap === 'normal' && isLeaferAfterChar(char)) {
             // 中文排版：闭合标点跟随上一行，避免 “，。！？）】” 等打头。
@@ -713,20 +776,23 @@ export class RichText extends UI {
             this._lineHasNewline.push(false)
             currentLine = [char]
             currentWidth = charAdvance
+            isFirstLineOfPara = false
           }
         } else {
           currentLine.push(char)
           currentWidth += charAdvance
         }
-        
+
         linearCharIndex++
       }
-      
+
       if (currentLine.length > 0) {
         lines.push(currentLine)
         this._lineHasNewline.push(false)
       }
-      if (this._lineHasNewline.length) {
+      // 只有本段落确实产生了行时，才把段末换行标记写到本段最后一行，
+      // 否则会污染上一段落的标记，导致 _linearToLocation 整体错位。
+      if (this._lineHasNewline.length && lines.length > paraStartLineIndex) {
         this._lineHasNewline[this._lineHasNewline.length - 1] = !!paragraphNewlineFlags[paraIdx]
       }
       this._paragraphEndLines.add(lines.length - 1)
@@ -756,56 +822,103 @@ export class RichText extends UI {
   
   private _measureText(): void {
     this._lineMetrics = []
-    
+
     let y = 0
-    
+
     for (let lineIdx = 0; lineIdx < this._lines.length; lineIdx++) {
       const line = this._lines[lineIdx]
       const chars: ICharMetrics[] = []
-      
+
       // 首行缩进（仅第一行或段首行，与 Leafer paraStart 一致）
-      let x = lineIdx === 0 || this._isParagraphStart(lineIdx)
-        ? this.paraIndent 
+      const indent = lineIdx === 0 || this._isParagraphStart(lineIdx)
+        ? this.paraIndent
         : 0
-      
+      let x = indent
+
+      // 行内最大字号：决定行盒高度与基线（混合字号时不能只用元素级 fontSize）
+      let maxFontSize = 0
+
       for (let charIdx = 0; charIdx < line.length; charIdx++) {
         const char = line[charIdx]
         const style = this._getCharStyle(lineIdx, charIdx)
-        
+
+        // ⚠️ 测量必须与绘制使用同一字形，否则 textCase 会导致字符重叠
+        const displayChar = this._applyTextCase(
+          char,
+          style.textCase,
+          this._isWordStartInLine(line, charIdx)
+        )
+
         const width = measureTextWidth(
           this._measureCtx,
-          char,
+          displayChar,
           style.fontSize!,
           style.fontFamily!,
           style.fontWeight,
           style.italic
         )
-        
+
         // 字间距
         const letterSpacing = this._parseLetterSpacing(style.letterSpacing, style.fontSize!)
-        
+
+        if (style.fontSize! > maxFontSize) maxFontSize = style.fontSize!
+
         chars.push({ char, x, width, style })
         x += width + letterSpacing
       }
-      
-      // 行高用元素级 fontSize 计算（与 Leafer 一致）
-      const lineHeightValue = this._parseLineHeight(this.lineHeight, this.fontSize)
-      
+
+      // 空行按元素级字号计算行盒
+      if (!maxFontSize) maxFontSize = this.fontSize
+
+      // 行高按行内最大字号计算（percent 行高在混合字号时才正确）
+      const lineHeightValue = this._parseLineHeight(this.lineHeight, maxFontSize)
+
+      // Leafer 公式: baseLine = lineHeight - (lineHeight - fontSize * 0.7) / 2
+      const baseline = lineHeightValue - (lineHeightValue - maxFontSize * 0.7) / 2
+
       // 段落间距：在段首行之前加（与 Leafer 一致：先 starY += paraSpacing 再 row.y = starY）
       if (lineIdx > 0 && this._isParagraphStart(lineIdx)) {
         y += this.paraSpacing
       }
-      
-      this._lineMetrics.push({ chars, y, height: lineHeightValue })
+
+      this._lineMetrics.push({
+        chars,
+        y,
+        height: lineHeightValue,
+        baseline,
+        maxFontSize,
+        indent,
+        alignOffset: 0
+      })
       y += lineHeightValue
     }
-    
+
     // 垂直对齐（与 Leafer layoutText 一致）
     this._applyVerticalAlign()
-    
+
     // 应用文本对齐（调整字符 x 坐标）
     this._applyTextAlignToMetrics()
   }
+
+  /**
+   * 判断行内某字符是否是单词首字符（用于 textCase: 'title'）
+   */
+  private _isWordStartInLine(line: string[], charIdx: number): boolean {
+    if (charIdx === 0) return true
+    return RE_WORD_BOUNDARY.test(line[charIdx - 1])
+  }
+
+  /**
+   * 样式变更后的重排：字号/字间距变化会影响换行，必须重新分行而不能只重新测量。
+   */
+  private _relayout(): void {
+    this._updateGraphemes()
+    this._measureText()
+    this.__layout.boxChanged || this.__layout.boxChange()
+    this.forceUpdate()
+    this.forceRender()
+  }
+
   
   private _applyVerticalAlign(): void {
     if (!this._lineMetrics.length) return
@@ -837,21 +950,29 @@ export class RichText extends UI {
   
   /**
    * 应用文本对齐到字符位置（两端对齐需要调整字符间距）
+   * autoWidth 时按最长行做参照，保证多行自动宽度文本也能居中/右对齐（与 Figma 一致）
    */
   private _applyTextAlignToMetrics(): void {
-    const padding = this._parsePadding(this.padding)
-    const containerWidth = this.autoWidth 
-      ? 0 
-      : Math.abs(this.width || 0) - padding.left - padding.right
-    
-    if (!containerWidth || containerWidth <= 0) return
-    
+    const align = this.textAlign || 'left'
+    if (align === 'left') {
+      for (const line of this._lineMetrics) line.alignOffset = 0
+      return
+    }
+
+    const containerWidth = this._getAlignContainerWidth()
+    if (containerWidth <= 0) {
+      for (const line of this._lineMetrics) line.alignOffset = 0
+      return
+    }
+
     for (let lineIdx = 0; lineIdx < this._lineMetrics.length; lineIdx++) {
       const line = this._lineMetrics[lineIdx]
-      if (!line.chars.length) continue
-      
-      const { alignOffset, extraSpacing } = this._getAlignOffsetAndSpacing(line, lineIdx)
-      
+
+      const { alignOffset, extraSpacing } = this._getAlignOffsetAndSpacing(line, lineIdx, containerWidth)
+
+      // 空行也要记录 alignOffset，否则光标/选区会跳到最左侧
+      line.alignOffset = alignOffset
+
       // 应用对齐偏移和两端对齐间距
       if (alignOffset !== 0 || extraSpacing !== 0) {
         let cumulativeSpacing = 0
@@ -862,6 +983,35 @@ export class RichText extends UI {
       }
     }
   }
+
+  /**
+   * 对齐参照宽度：固定宽度用 width - padding；autoWidth 用最长行宽
+   */
+  private _getAlignContainerWidth(): number {
+    const padding = this._parsePadding(this.padding)
+
+    if (!this.autoWidth) {
+      return Math.abs(this.width || 0) - padding.left - padding.right
+    }
+
+    let maxLineWidth = 0
+    for (const line of this._lineMetrics) {
+      const w = this._getLineContentWidth(line)
+      if (w > maxLineWidth) maxLineWidth = w
+    }
+    return maxLineWidth
+  }
+
+  /**
+   * 行内容宽度（不含行末字间距，与排版惯例一致，避免右对齐多出一个 spacing）
+   * 注意：必须在应用 alignOffset 之前调用，或用于同一次对齐计算内部。
+   */
+  private _getLineContentWidth(line: ILineMetrics): number {
+    if (!line.chars.length) return line.indent
+    const lastChar = line.chars[line.chars.length - 1]
+    return lastChar.x + lastChar.width
+  }
+
   
   /**
    * 解析 letterSpacing — 与 Leafer UnitConvert.number 一致：
@@ -987,31 +1137,36 @@ export class RichText extends UI {
       lineStyles.set(charIndex, { ...existing, ...style })
     }
     
-    this._measureText()
-    this.forceUpdate()
-    this.forceRender()
+    this._relayout()
   }
   
   // ============ 坐标转换 ============
   
-  private _linearToLocation(index: number): ICursorLocation {
+  private _linearToLocation(index: number, upstream = false): ICursorLocation {
     if (!this._lines.length) return { lineIndex: 0, charIndex: 0 }
-    
+
     let charCount = 0
-    
+
     for (let lineIndex = 0; lineIndex < this._lines.length; lineIndex++) {
       const lineLength = this._lines[lineIndex].length
       const hasNewline = !!this._lineHasNewline[lineIndex]
-      
-      // 软换行（无 \n）：边界位置属于下一行首字符，用严格 <
+
+      // 软换行（无 \n）：边界位置默认属于下一行首字符，用严格 <
       // 硬换行（有 \n）：边界位置是行尾（\n 前），用 <=
-      if (hasNewline ? (index <= charCount + lineLength) : (index < charCount + lineLength)) {
+      // upstream（行尾亲和）：软换行边界也归属本行行尾，解决“点击/End 键落到下一行”的问题
+      const inclusive = hasNewline || upstream
+      if (inclusive ? (index <= charCount + lineLength) : (index < charCount + lineLength)) {
         return { lineIndex, charIndex: index - charCount }
       }
       charCount += lineLength + (hasNewline ? 1 : 0)
     }
-    
+
     return { lineIndex: this._lines.length - 1, charIndex: this._lines[this._lines.length - 1]?.length || 0 }
+  }
+
+  /** 光标所在位置的定位（考虑亲和性） */
+  private _caretLocation(index: number): ICursorLocation {
+    return this._linearToLocation(index, this._caretUpstream)
   }
   
   private _locationToLinear(lineIndex: number, charIndex: number): number {
@@ -1025,43 +1180,53 @@ export class RichText extends UI {
   
   private _pointerToIndex(x: number, y: number): number {
     if (!this._lineMetrics.length) return 0
-    
+
     // 获取 padding 和调整坐标
     const padding = this._parsePadding(this.padding)
     const adjustedX = x - padding.left
     const adjustedY = y - padding.top
-    
-    // 找到对应的行
+
+    const lineIndex = this._pointerToLineIndex(adjustedY)
+    const line = this._lineMetrics[lineIndex]
+    if (!line) return 0
+
+    const charIndex = this._xToCharIndex(line, adjustedX)
+
+    // 点击软换行行的右侧空白时，光标应停在本行行尾而非下一行行首
+    this._caretUpstream =
+      charIndex >= line.chars.length &&
+      line.chars.length > 0 &&
+      !this._lineHasNewline[lineIndex] &&
+      lineIndex < this._lineMetrics.length - 1
+    this._goalX = null
+
+    return this._locationToLinear(lineIndex, charIndex)
+  }
+
+  /** y（已扣除 padding）→ 行号 */
+  private _pointerToLineIndex(adjustedY: number): number {
     let lineIndex = 0
     for (let i = 0; i < this._lineMetrics.length; i++) {
       const line = this._lineMetrics[i]
-      if (adjustedY >= line.y && adjustedY < line.y + line.height) {
+      if (adjustedY < line.y) break
+      if (adjustedY < line.y + line.height) {
         lineIndex = i
         break
       }
-      if (adjustedY >= line.y + line.height) lineIndex = i
+      lineIndex = i
     }
-    
-    lineIndex = Math.max(0, Math.min(lineIndex, this._lineMetrics.length - 1))
-    const line = this._lineMetrics[lineIndex]
-    if (!line) return 0
-    
-    // 在行内找字符（字符位置已包含对齐偏移）
-    let charIndex = 0
-    if (line.chars.length === 0) {
-      charIndex = 0
-    } else {
-      for (let i = 0; i < line.chars.length; i++) {
-        const char = line.chars[i]
-        if (adjustedX < char.x + char.width / 2) {
-          charIndex = i
-          break
-        }
-        charIndex = i + 1
-      }
+    return Math.max(0, Math.min(lineIndex, this._lineMetrics.length - 1))
+  }
+
+  /** x（已扣除 padding）→ 行内字符下标（半宽命中） */
+  private _xToCharIndex(line: ILineMetrics, adjustedX: number): number {
+    if (!line.chars.length) return 0
+
+    for (let i = 0; i < line.chars.length; i++) {
+      const char = line.chars[i]
+      if (adjustedX < char.x + char.width / 2) return i
     }
-    
-    return this._locationToLinear(lineIndex, charIndex)
+    return line.chars.length
   }
   
   // ============ 渲染方法 ============
@@ -1097,9 +1262,15 @@ export class RichText extends UI {
       // 如果是自定义省略符（如 '...'），绘制在右下角
       if (typeof this.textOverflow === 'string' && this.textOverflow !== 'show' && this.textOverflow !== 'hide') {
         const { width, height } = this.__layout.boxBounds
+        const padding = this._parsePadding(this.padding)
         ctx.fillStyle = this._fillToString(this.fill)
         ctx.font = buildFontString(this.fontSize, this.fontFamily, this.fontWeight, this.italic)
-        ctx.fillText(this.textOverflow, width - 30, height - 5)
+        ctx.textBaseline = 'alphabetic'
+        // 位置按字号计算，不能硬编码
+        const ellipsisWidth = ctx.measureText(this.textOverflow).width
+        const ex = Math.max(0, width - padding.right - ellipsisWidth)
+        const ey = Math.max(this.fontSize, height - padding.bottom - this.fontSize * 0.25)
+        ctx.fillText(this.textOverflow, ex, ey)
       }
       ctx.restore()
     }
@@ -1186,20 +1357,22 @@ export class RichText extends UI {
     }
     
     // 绘制所有文字到 canvas 外面（y - bigOffset）
-    // Leafer 公式: baseLine = lineHeight - (lineHeight - fontSize * 0.7) / 2
-    const __lineHeight = this._parseLineHeight(this.lineHeight, this.fontSize)
-    const __baseLineOffset = __lineHeight - (__lineHeight - this.fontSize * 0.7) / 2
+    // 基线按行内最大字号计算，见 _measureText
     for (let lineIdx = 0; lineIdx < this._lineMetrics.length; lineIdx++) {
       const line = this._lineMetrics[lineIdx]
-      const baseline = line.y + __baseLineOffset
-      
+      const baseline = line.y + line.baseline
+
       for (let charIdx = 0; charIdx < line.chars.length; charIdx++) {
         const char = line.chars[charIdx]
         const { x, style } = char
         const finalX = ox + x + padding.left
         const finalY = oy + baseline + padding.top - bigOffset  // 画到 canvas 外面
-        
-        const displayChar = this._applyTextCase(char.char, style.textCase)
+
+        const displayChar = this._applyTextCase(
+          char.char,
+          style.textCase,
+          this._isWordStartInLine(this._lines[lineIdx] || [], charIdx)
+        )
         
         offCtx.font = buildFontString(
           style.fontSize!,
@@ -1237,13 +1410,12 @@ export class RichText extends UI {
    * 在 clip 区域内调用
    */
   private _drawTextContent(ctx: CanvasRenderingContext2D, padding: { top: number; right: number; bottom: number; left: number }, gradientBounds: any): void {
-    // Leafer 公式: baseLine = lineHeight - (lineHeight - fontSize * 0.7) / 2
-    const __lineHeight = this._parseLineHeight(this.lineHeight, this.fontSize)
-    const __baseLineOffset = __lineHeight - (__lineHeight - this.fontSize * 0.7) / 2
-    
+    // 基线按行内最大字号计算（见 _measureText），混合字号时各行分别对齐
+    ctx.textBaseline = 'alphabetic'
+
     for (let lineIdx = 0; lineIdx < this._lineMetrics.length; lineIdx++) {
       const line = this._lineMetrics[lineIdx]
-      const baseline = line.y + __baseLineOffset
+      const baseline = line.y + line.baseline
       
       // 调试模式：绘制基线和行框
       if (this.debugMode) {
@@ -1285,7 +1457,11 @@ export class RichText extends UI {
           ctx.fillRect(finalX, bgY + padding.top, char.width, bgHeight)
         }
         
-        let displayChar = this._applyTextCase(char.char, style.textCase)
+        let displayChar = this._applyTextCase(
+          char.char,
+          style.textCase,
+          this._isWordStartInLine(this._lines[lineIdx] || [], charIdx)
+        )
         
         const stroke = (style as any).stroke
         const strokeWidth = (style as any).strokeWidth ?? 0
@@ -1372,28 +1548,106 @@ export class RichText extends UI {
           }
         }
         
-        // 绘制装饰线（textDecoration 或兼容旧的 underline/linethrough）
-        this._drawTextDecoration(ctx, style, finalX, finalY, char.width, line.height)
-        
+        // 装饰线在行级统一绘制（见 _drawLineDecorations），
+        // 避免逐字符绘制在字间距处断线
+
         ctx.restore()
       }
+
+      this._drawLineDecorations(ctx, line, baseline, padding)
     }
+  }
+
+  /**
+   * 行级绘制装饰线：把相邻且装饰相同的字符合并为一段，避免字间距处断线
+   */
+  private _drawLineDecorations(
+    ctx: CanvasRenderingContext2D,
+    line: ILineMetrics,
+    baseline: number,
+    padding: { top: number; right: number; bottom: number; left: number }
+  ): void {
+    const chars = line.chars
+    if (!chars.length) return
+
+    ctx.save()
+
+    let runStart = -1
+    let runKey = ''
+
+    const flush = (endIdx: number) => {
+      if (runStart < 0) return
+      const startChar = chars[runStart]
+      const endChar = chars[endIdx]
+      const x1 = startChar.x + padding.left
+      // 段末取下一个字符起点，从而覆盖内部字间距；行尾不多出
+      const x2 = (endIdx + 1 < chars.length ? chars[endIdx + 1].x : endChar.x + endChar.width) + padding.left
+
+      this._drawTextDecoration(ctx, startChar.style, x1, baseline + padding.top, x2 - x1, line.height)
+      runStart = -1
+      runKey = ''
+    }
+
+    for (let i = 0; i < chars.length; i++) {
+      const key = this._decorationKey(chars[i].style)
+
+      if (!key) {
+        flush(i - 1)
+        continue
+      }
+      if (runStart < 0) {
+        runStart = i
+        runKey = key
+        continue
+      }
+      if (key !== runKey) {
+        flush(i - 1)
+        runStart = i
+        runKey = key
+      }
+    }
+    flush(chars.length - 1)
+
+    ctx.restore()
+  }
+
+  /**
+   * 装饰线归一化标识：无装饰返回空串，用于合并相邻字符
+   */
+  private _decorationKey(style: ICharStyle): string {
+    let decoration: any = style.textDecoration
+
+    if ((!decoration || decoration === 'none') && (style.underline || style.linethrough)) {
+      decoration = style.underline && style.linethrough
+        ? 'under-delete'
+        : (style.underline ? 'under' : 'delete')
+    }
+    if (!decoration || decoration === 'none') return ''
+
+    const type = typeof decoration === 'object' ? decoration.type : decoration
+    if (!type || type === 'none') return ''
+
+    const color = typeof decoration === 'object' ? this._colorToString(decoration.color) : undefined
+    const offset = typeof decoration === 'object' ? (decoration.offset || 0) : 0
+
+    return `${type}|${color ?? this._fillToString(style.fill)}|${offset}|${style.fontSize}`
   }
   
   /**
    * 应用文本大小写转换
+   * @param isWordStart 是否为单词首字符（textCase: 'title' 需要）
    */
-  private _applyTextCase(char: string, textCase: ITextCase | undefined): string {
+  private _applyTextCase(char: string, textCase: ITextCase | undefined, isWordStart = true): string {
     if (!textCase || textCase === 'none') return char
-    
+
     switch (textCase) {
       case 'upper':
         return char.toUpperCase()
       case 'lower':
         return char.toLowerCase()
       case 'title':
-        // title 需要在词首大写，这里简化处理
-        return char.toUpperCase()
+        // 词首大写，其余小写
+        return isWordStart ? char.toUpperCase() : char.toLowerCase()
       default:
         return char
     }
@@ -1438,23 +1692,25 @@ export class RichText extends UI {
     }
     
     ctx.strokeStyle = decorationColor
-    ctx.lineWidth = 1
-    
+    // 线宽随字号缩放，避免大字号下装饰线过细
+    const fontSize = style.fontSize || this.fontSize
+    ctx.lineWidth = Math.max(1, Math.round(fontSize / 16))
+
     // 下划线（基线下方）
     if (decoration === 'under' || decoration === 'under-delete') {
-      // Figma 标准：下划线在基线下方约 2px，可通过 offset 调整
-      const underlineY = y + 2 + decorationOffset
+      // Figma 标准：下划线在基线下方约 fontSize 的 12%，可通过 offset 调整
+      const underlineY = y + Math.max(2, fontSize * 0.12) + decorationOffset
       ctx.beginPath()
       ctx.moveTo(x, underlineY)
       ctx.lineTo(x + width, underlineY)
       ctx.stroke()
     }
-    
+
     // 删除线（字符中部）
     if (decoration === 'delete' || decoration === 'under-delete') {
       // Figma 标准：删除线在字符高度的中部
       // 中部 = 基线 - (fontSize * 0.35) 约为字符高度的中间位置
-      const deleteY = y - (style.fontSize! * 0.35)
+      const deleteY = y - fontSize * 0.35 + decorationOffset
       ctx.beginPath()
       ctx.moveTo(x, deleteY)
       ctx.lineTo(x + width, deleteY)
@@ -1787,48 +2043,44 @@ export class RichText extends UI {
   /**
    * 获取文本对齐偏移和两端对齐的额外间距
    */
-  private _getAlignOffsetAndSpacing(line: ILineMetrics, lineIdx: number): { alignOffset: number; extraSpacing: number } {
-    if (!line.chars.length) return { alignOffset: 0, extraSpacing: 0 }
-    
-    // 计算行的实际宽度（包括最后一个字符的字间距）
-    const lastChar = line.chars[line.chars.length - 1]
-    const lastLetterSpacing = this._parseLetterSpacing(lastChar.style.letterSpacing, lastChar.style.fontSize!)
-    const lineWidth = lastChar.x + lastChar.width + lastLetterSpacing
-    
-    // 容器宽度（考虑 padding）
-    const padding = this._parsePadding(this.padding)
-    const containerWidth = this.autoWidth 
-      ? lineWidth 
-      : Math.abs(this.width || lineWidth) - padding.left - padding.right
-    
+  private _getAlignOffsetAndSpacing(
+    line: ILineMetrics,
+    lineIdx: number,
+    containerWidth: number
+  ): { alignOffset: number; extraSpacing: number } {
+    // 行宽不含行末字间距，避免右对齐/两端对齐超出右边界
+    const lineWidth = this._getLineContentWidth(line)
     const gap = containerWidth - lineWidth
-    
+
+    // 空行只做水平对齐偏移，不参与两端对齐
+    const isEmpty = line.chars.length === 0
+
     switch (this.textAlign) {
       case 'center':
         return { alignOffset: gap / 2, extraSpacing: 0 }
-      
+
       case 'right':
         return { alignOffset: gap, extraSpacing: 0 }
-      
+
       case 'justify':
       case 'justify-letter':
-        // 两端对齐（最后一行除外）
-        if (!this._paragraphEndLines.has(lineIdx) && line.chars.length > 1 && gap > 0) {
+        // 两端对齐（段落最后一行除外）
+        if (!isEmpty && !this._paragraphEndLines.has(lineIdx) && line.chars.length > 1 && gap > 0) {
           // 将额外空间均分到字符间隔中
           const extraSpacing = gap / (line.chars.length - 1)
           return { alignOffset: 0, extraSpacing }
         }
         return { alignOffset: 0, extraSpacing: 0 }
-      
+
       case 'both':
       case 'both-letter':
         // 强制两端对齐（包括最后一行）
-        if (line.chars.length > 1 && gap > 0) {
+        if (!isEmpty && line.chars.length > 1 && gap > 0) {
           const extraSpacing = gap / (line.chars.length - 1)
           return { alignOffset: 0, extraSpacing }
         }
         return { alignOffset: 0, extraSpacing: 0 }
-      
+
       default:
         return { alignOffset: 0, extraSpacing: 0 }
     }
@@ -1857,45 +2109,54 @@ export class RichText extends UI {
   }
   
   private _drawSelection(ctx: CanvasRenderingContext2D): void {
-    const start = this._linearToLocation(this.selectionStart)
-    const end = this._linearToLocation(this.selectionEnd)
-    
+    // 选区起点用 downstream、终点用 upstream，保证跨软换行时不会多高亮一行
+    const start = this._linearToLocation(this.selectionStart, false)
+    const end = this._linearToLocation(this.selectionEnd, true)
+
     const padding = this._parsePadding(this.padding)
     ctx.fillStyle = this.selectionColor
-    
+
     for (let lineIdx = start.lineIndex; lineIdx <= end.lineIndex; lineIdx++) {
       const line = this._lineMetrics[lineIdx]
       if (!line) continue
-      
+
+      const isLastLine = lineIdx === end.lineIndex
       const startChar = lineIdx === start.lineIndex ? start.charIndex : 0
-      const endChar = lineIdx === end.lineIndex ? end.charIndex : line.chars.length
-      
-      let x1 = 0
-      let x2 = 0
-      
-      if (line.chars.length === 0) {
-        // 空行
-        x1 = 0
-        x2 = 10 // 最小宽度
+      const endChar = isLastLine ? end.charIndex : line.chars.length
+
+      // 选区终点正好落在本行行首：本行不属于选区
+      if (isLastLine && lineIdx !== start.lineIndex && endChar <= 0) continue
+
+      // 行尾换行符/空行的占位宽度（按行内字号，不再硬编码 10px）
+      const breakWidth = line.maxFontSize * 0.3
+      const lineEndX = this._getLineEndX(line)
+
+      let x1: number
+      let x2: number
+
+      if (!line.chars.length) {
+        // 空行：位置需要包含缩进与对齐偏移，宽度用换行占位宽度
+        x1 = line.indent + line.alignOffset
+        x2 = x1 + breakWidth
       } else if (startChar >= line.chars.length) {
-        // 行尾
-        const lastChar = line.chars[line.chars.length - 1]
-        const letterSpacing = this._parseLetterSpacing(lastChar.style.letterSpacing, lastChar.style.fontSize!)
-        x1 = lastChar.x + lastChar.width + letterSpacing
-        x2 = x1 + 10
+        x1 = lineEndX
+        x2 = x1 + breakWidth
       } else {
-        x1 = line.chars[startChar]?.x || 0
-        if (endChar === 0) {
-          x2 = 0
+        x1 = line.chars[startChar].x
+        if (endChar <= 0) {
+          x2 = x1
         } else if (endChar >= line.chars.length) {
-          const lastChar = line.chars[line.chars.length - 1]
-          const letterSpacing = this._parseLetterSpacing(lastChar.style.letterSpacing, lastChar.style.fontSize!)
-          x2 = lastChar.x + lastChar.width + letterSpacing
+          x2 = lineEndX
         } else {
-          x2 = line.chars[endChar]?.x || x1
+          x2 = line.chars[endChar].x
         }
       }
-      
+
+      // 中间行 / 起始行：若该行以硬换行结束，补上换行符的占位宽度
+      if (!isLastLine && line.chars.length && this._lineHasNewline[lineIdx]) {
+        x2 = lineEndX + breakWidth
+      }
+
       if (x2 > x1) {
         // 字符位置已包含对齐偏移，只需加 padding
         const finalX1 = x1 + padding.left
@@ -1904,40 +2165,52 @@ export class RichText extends UI {
       }
     }
   }
-  
+
+  /** 行尾 x（最后一个字符右边缘，含其字间距） */
+  private _getLineEndX(line: ILineMetrics): number {
+    if (!line.chars.length) return line.indent + line.alignOffset
+    const lastChar = line.chars[line.chars.length - 1]
+    const letterSpacing = this._parseLetterSpacing(lastChar.style.letterSpacing, lastChar.style.fontSize!)
+    return lastChar.x + lastChar.width + letterSpacing
+  }
+
   private _drawCursor(ctx: CanvasRenderingContext2D): void {
-    const loc = this._linearToLocation(this.selectionStart)
+    const loc = this._caretLocation(this.selectionStart)
     const line = this._lineMetrics[loc.lineIndex]
     if (!line) return
-    
+
     const { x, y } = this._getCursorLocalPosition()
-    const finalX = x
-    const finalY = y
-    
+
     ctx.globalAlpha = this._cursorOpacity
     ctx.fillStyle = this.cursorColor
-    ctx.fillRect(finalX, finalY, this.cursorWidth, line.height)
+    ctx.fillRect(x, y, this.cursorWidth, line.height)
   }
-  
+
   private _getCursorLocalPosition(): { x: number; y: number } {
-    const loc = this._linearToLocation(this.selectionStart)
+    return this._getLocalPositionForIndex(this.selectionStart, this._caretUpstream)
+  }
+
+  /**
+   * 线性索引 → 局部坐标（含 padding），upstream 控制软换行行尾亲和
+   */
+  private _getLocalPositionForIndex(index: number, upstream: boolean): { x: number; y: number } {
+    const loc = this._linearToLocation(index, upstream)
     const line = this._lineMetrics[loc.lineIndex]
     const padding = this._parsePadding(this.padding)
     if (!line) return { x: padding.left, y: padding.top }
-    
-    let x = 0
-    if (line.chars.length === 0 || loc.charIndex === 0) {
-      // 空行或行首
-      x = loc.charIndex === 0 && line.chars.length > 0 ? line.chars[0].x : 0
+
+    let x: number
+    if (!line.chars.length) {
+      // 空行：缩进 + 对齐偏移
+      x = line.indent + line.alignOffset
+    } else if (loc.charIndex <= 0) {
+      x = line.chars[0].x
     } else if (loc.charIndex >= line.chars.length) {
-      // 行尾
-      const lastChar = line.chars[line.chars.length - 1]
-      const letterSpacing = this._parseLetterSpacing(lastChar.style.letterSpacing, lastChar.style.fontSize!)
-      x = lastChar.x + lastChar.width + letterSpacing
+      x = this._getLineEndX(line)
     } else {
       x = line.chars[loc.charIndex].x
     }
-    
+
     return { x: x + padding.left, y: line.y + padding.top }
   }
   
@@ -2099,9 +2372,10 @@ export class RichText extends UI {
   public enterEditing(cursorPosition?: number): void {
     if (this.isEditing || !this.editable) return
     
-    // 确保文本已初始化
-    if (!this._graphemes.length && this.text) {
+    // 确保文本已初始化（空文本也要有一行 metrics，否则看不到光标）
+    if (!this._lineMetrics.length) {
       this._updateGraphemes()
+      this._measureText()
     }
     
     // 通知管理器，退出其他编辑器
@@ -2368,16 +2642,27 @@ export class RichText extends UI {
   private _onInput(forceOrEvent?: boolean | Event): void {
     const force = typeof forceOrEvent === 'boolean' ? forceOrEvent : false
     if (!this._hiddenTextarea || (this._inComposition && !force)) return
-    
+
+    // 粘贴进来的 \r\n / \r 需要归一化，否则 \r 会被当普通字符参与排版
+    const rawValue = this._hiddenTextarea.value
+    const normalized = rawValue.indexOf('\r') >= 0 ? rawValue.replace(/\r\n?/g, '\n') : rawValue
+    if (normalized !== rawValue) {
+      const caret = this._hiddenTextarea.selectionStart
+      const delta = rawValue.length - normalized.length
+      this._hiddenTextarea.value = normalized
+      const newCaret = Math.max(0, caret - delta)
+      this._hiddenTextarea.selectionStart = this._hiddenTextarea.selectionEnd = newCaret
+    }
+
     const newText = this._hiddenTextarea.value
     const oldText = String(this.text || '')
-    
+
     if (newText === oldText) {
       this.selectionStart = this._codeUnitToGraphemeIndex(this._hiddenTextarea.selectionStart)
       this.selectionEnd = this._codeUnitToGraphemeIndex(this._hiddenTextarea.selectionEnd)
       return
     }
-    
+
     const isCompositionEvent = this._inComposition || force
     if (isCompositionEvent) {
       if (!this._compositionSnapshotRecorded) {
@@ -2385,19 +2670,20 @@ export class RichText extends UI {
         this._compositionSnapshotRecorded = true
       }
     } else {
-      this._recordSnapshot()
+      // 连续键入合并为一个撤销步骤
+      this._recordSnapshot({ coalesce: true })
     }
-    
+
     // 文本 diff + 样式迁移（参考 Fabric 思路）
     const oldG = this._graphemes
     const newG = graphemeSplit(newText)
-    
+
     // 找出公共前缀
     let prefix = 0
     while (prefix < oldG.length && prefix < newG.length && oldG[prefix] === newG[prefix]) {
       prefix++
     }
-    
+
     // 找出公共后缀
     let suffix = 0
     while (
@@ -2407,18 +2693,20 @@ export class RichText extends UI {
     ) {
       suffix++
     }
-    
+
     const removedCount = oldG.length - prefix - suffix
     const insertedCount = newG.length - prefix - suffix
-    
+
     // 先迁移样式（用旧的 _lines），然后再更新 text
     this._shiftStylesBeforeTextChange(prefix, removedCount, insertedCount)
-    
+
     // 更新文本（会触发 _updateGraphemes 和 _splitLines）
     this.text = newText
     this.selectionStart = this._codeUnitToGraphemeIndexWith(newText, newG, this._hiddenTextarea.selectionStart)
     this.selectionEnd = this._codeUnitToGraphemeIndexWith(newText, newG, this._hiddenTextarea.selectionEnd)
-    
+    this._caretUpstream = false
+    this._goalX = null
+
     this.forceUpdate()
     this.forceRender()
     this._updateTextareaPosition()
@@ -2459,11 +2747,12 @@ export class RichText extends UI {
       newLinearStyles.set(newIndex, style)
     }
     
-    // 3. 插入字符：继承前一字符样式
+    // 3. 插入字符：继承前一字符样式（行首时继承被替换/后继字符的样式）
+    // ⚠️ 不能用 oldLinearStyles.size 判边界：它是“有样式的字符数”，不是文本长度
     if (insertedCount > 0) {
-      const refIndex = start > 0 ? start - 1 : (start + removedCount < oldLinearStyles.size ? start + removedCount : -1)
+      const refIndex = start > 0 ? start - 1 : start + removedCount
       const refStyle = oldLinearStyles.get(refIndex)
-      
+
       if (refStyle) {
         for (let i = 0; i < insertedCount; i++) {
           newLinearStyles.set(start + i, { ...refStyle })
@@ -2498,7 +2787,10 @@ export class RichText extends UI {
   
   private _onKeyDown(e: KeyboardEvent): void {
     const isMod = e.ctrlKey || e.metaKey
-    
+
+    // 输入法组合期间不拦截任何按键，交给 IME 处理（Esc 用于取消候选）
+    if (this._inComposition || (e as any).isComposing) return
+
     // 修饰键组合
     if (isMod) {
       switch (e.key.toLowerCase()) {
@@ -2552,6 +2844,10 @@ export class RichText extends UI {
         e.preventDefault()
         this.exitEditing()
         break
+      case 'Tab':
+        // 不要让默认行为把焦点移出隐藏 textarea，导致编辑意外中断
+        e.preventDefault()
+        break
     }
   }
   
@@ -2559,7 +2855,10 @@ export class RichText extends UI {
   
   private _moveCursor(direction: -1 | 1, expand: boolean): void {
     let newPos = direction < 0 ? this.selectionStart : this.selectionEnd
-    
+
+    this._caretUpstream = false
+    this._goalX = null
+
     if (!expand && this.selectionStart !== this.selectionEnd) {
       this.selectionStart = this.selectionEnd = newPos
       this._selectionAnchor = null
@@ -2567,60 +2866,98 @@ export class RichText extends UI {
       newPos = Math.max(0, Math.min(newPos + direction, this._graphemes.length))
       this._updateSelection(newPos, expand)
     }
-    
+
     this._updateTextarea()
     this.forceRender()
   }
-  
+
   private _moveVertical(direction: -1 | 1, expand: boolean): void {
     const baseIndex = direction < 0 ? this.selectionStart : this.selectionEnd
-    const loc = this._linearToLocation(baseIndex)
-    const targetLine = Math.max(0, Math.min(loc.lineIndex + direction, this._lines.length - 1))
-    
-    if (targetLine === loc.lineIndex) return
-    
-    const targetCharIndex = Math.min(loc.charIndex, this._lines[targetLine].length)
-    const newPos = this._locationToLinear(targetLine, targetCharIndex)
-    
+    const loc = this._caretLocation(baseIndex)
+    const targetLineIdx = Math.max(0, Math.min(loc.lineIndex + direction, this._lines.length - 1))
+
+    if (targetLineIdx === loc.lineIndex) return
+
+    // 记忆目标 x（列），避免经过短行后列位被吃掉
+    if (this._goalX === null) {
+      const padding = this._parsePadding(this.padding)
+      this._goalX = this._getLocalPositionForIndex(baseIndex, this._caretUpstream).x - padding.left
+    }
+    const goalX = this._goalX
+
+    const targetMetrics = this._lineMetrics[targetLineIdx]
+    let targetCharIndex: number
+    if (targetMetrics) {
+      targetCharIndex = this._xToCharIndex(targetMetrics, goalX)
+    } else {
+      targetCharIndex = Math.min(loc.charIndex, this._lines[targetLineIdx].length)
+    }
+
+    // 软换行行尾需要 upstream 亲和，否则光标会显示在再下一行行首
+    const targetLine = this._lines[targetLineIdx]
+    this._caretUpstream =
+      targetCharIndex >= targetLine.length &&
+      targetLine.length > 0 &&
+      !this._lineHasNewline[targetLineIdx] &&
+      targetLineIdx < this._lines.length - 1
+
+    const newPos = this._locationToLinear(targetLineIdx, targetCharIndex)
+
     this._updateSelection(newPos, expand)
+    this._goalX = goalX
     this._updateTextarea()
     this.forceRender()
   }
-  
+
   private _moveToLineEnd(toStart: boolean, expand: boolean): void {
     const baseIndex = toStart ? this.selectionStart : this.selectionEnd
-    const loc = this._linearToLocation(baseIndex)
+    const loc = this._caretLocation(baseIndex)
     const lineStart = this._locationToLinear(loc.lineIndex, 0)
-    const lineEnd = lineStart + this._lines[loc.lineIndex].length
-    
+    const lineLength = this._lines[loc.lineIndex]?.length || 0
+    const lineEnd = lineStart + lineLength
+
+    this._goalX = null
+    // End 键停在本行行尾（软换行时不能跳到下一行行首）
+    this._caretUpstream = !toStart && !this._lineHasNewline[loc.lineIndex]
+
     this._updateSelection(toStart ? lineStart : lineEnd, expand)
     this._updateTextarea()
     this.forceRender()
   }
-  
+
   private _moveByWord(direction: -1 | 1, expand: boolean): void {
     const baseIndex = direction < 0 ? this.selectionStart : this.selectionEnd
     const text = this._graphemes
+
+    this._caretUpstream = false
+    this._goalX = null
+
     let index = baseIndex
-    
-    // 跳过空白
-    while (index >= 0 && index < text.length && RE_WORD_BOUNDARY.test(text[index])) {
-      index += direction
+
+    if (direction > 0) {
+      // 向右：先跳过当前词，再跳过后续分隔符
+      while (index < text.length && !this._isWordBoundaryChar(text[index])) index++
+      while (index < text.length && this._isWordBoundaryChar(text[index])) index++
+    } else {
+      // 向左：先跳过左侧分隔符，再跳到词首
+      while (index > 0 && this._isWordBoundaryChar(text[index - 1])) index--
+      while (index > 0 && !this._isWordBoundaryChar(text[index - 1])) index--
     }
-    
-    // 跳过单词
-    while (index >= 0 && index < text.length && !RE_WORD_BOUNDARY.test(text[index])) {
-      index += direction
-    }
-    
-    if (direction === -1 && index >= 0 && RE_WORD_BOUNDARY.test(text[index])) {
-      index++
-    }
-    
+
     const newPos = Math.max(0, Math.min(index, text.length))
     this._updateSelection(newPos, expand)
     this._updateTextarea()
     this.forceRender()
+  }
+
+  /**
+   * 词边界判定：空白、常见标点，以及 CJK 字符（CJK 逐字成词，避免 Ctrl+←/→ 跨越整段）
+   */
+  private _isWordBoundaryChar(char: string): boolean {
+    if (!char) return true
+    if (RE_WORD_BOUNDARY.test(char)) return true
+    if (RE_PUNCTUATION.test(char)) return true
+    return RE_CJK.test(char)
   }
   
   private _updateSelection(newPos: number, expand: boolean): void {
@@ -2647,28 +2984,54 @@ export class RichText extends UI {
   
   private _selectWord(index: number): void {
     const text = this._graphemes
-    
-    let start = index
-    while (start > 0 && !RE_WORD_BOUNDARY.test(text[start - 1])) start--
-    
-    let end = index
-    while (end < text.length && !RE_WORD_BOUNDARY.test(text[end])) end++
-    
+    if (!text.length) return
+
+    // 点在词尾时向左取词
+    let pivot = Math.max(0, Math.min(index, text.length - 1))
+    if (this._isWordBoundaryChar(text[pivot]) && pivot > 0 && !this._isWordBoundaryChar(text[pivot - 1])) {
+      pivot--
+    }
+
+    let start: number
+    let end: number
+
+    if (this._isWordBoundaryChar(text[pivot])) {
+      // CJK / 标点：选中单个字符；连续空白：选中整段空白
+      if (RE_WORD_BOUNDARY.test(text[pivot])) {
+        start = pivot
+        end = pivot
+        while (start > 0 && RE_WORD_BOUNDARY.test(text[start - 1])) start--
+        while (end < text.length && RE_WORD_BOUNDARY.test(text[end])) end++
+      } else {
+        start = pivot
+        end = pivot + 1
+      }
+    } else {
+      start = pivot
+      end = pivot
+      while (start > 0 && !this._isWordBoundaryChar(text[start - 1])) start--
+      while (end < text.length && !this._isWordBoundaryChar(text[end])) end++
+    }
+
     this.selectionStart = start
     this.selectionEnd = end
     this._selectionAnchor = null
+    this._caretUpstream = false
+    this._goalX = null
     this._updateTextarea()
     this.forceRender()
   }
-  
+
   private _selectLine(index: number): void {
-    const loc = this._linearToLocation(index)
+    const loc = this._caretLocation(index)
     const start = this._locationToLinear(loc.lineIndex, 0)
-    const end = start + this._lines[loc.lineIndex].length
-    
+    const end = start + (this._lines[loc.lineIndex]?.length || 0)
+
     this.selectionStart = start
     this.selectionEnd = end
     this._selectionAnchor = null
+    this._caretUpstream = false
+    this._goalX = null
     this._updateTextarea()
     this.forceRender()
   }
@@ -2677,96 +3040,130 @@ export class RichText extends UI {
   
   private _startCursorBlink(): void {
     this._stopCursorBlink()
-    
-    const speed = RICHTEXT_DEFAULTS.cursorBlinkSpeed
-    let increasing = false
-    
-    const blink = () => {
+
+    this._cursorOpacity = 1
+
+    // 用定时切换代替逐帧渐变：逐帧 forceRender 会导致 60fps 全元素重绘
+    this._cursorTimer = window.setInterval(() => {
       if (!this.isEditing || this.selectionStart !== this.selectionEnd) {
-        this._cursorOpacity = 1
+        if (this._cursorOpacity !== 1) {
+          this._cursorOpacity = 1
+          this.forceRender()
+        }
         return
       }
-      
-      if (increasing) {
-        this._cursorOpacity += speed
-        if (this._cursorOpacity >= 1) {
-          this._cursorOpacity = 1
-          increasing = false
-        }
-      } else {
-        this._cursorOpacity -= speed
-        if (this._cursorOpacity <= 0) {
-          this._cursorOpacity = 0
-          increasing = true
-        }
-      }
-      
+      this._cursorOpacity = this._cursorOpacity > 0 ? 0 : 1
       this.forceRender()
-      this._cursorTimer = requestAnimationFrame(blink) as any
-    }
-    
-    setTimeout(() => {
-      this._cursorTimer = requestAnimationFrame(blink) as any
-    }, RICHTEXT_DEFAULTS.cursorDelay)
+    }, RICHTEXT_DEFAULTS.cursorBlinkInterval)
   }
-  
+
   private _stopCursorBlink(): void {
-    if (this._cursorTimer) {
-      cancelAnimationFrame(this._cursorTimer)
+    if (this._cursorTimer !== null) {
+      clearInterval(this._cursorTimer)
       this._cursorTimer = null
     }
     this._cursorOpacity = 1
   }
   
   // ============ Undo/Redo ============
-  
-  private _recordSnapshot(): void {
-    this._undoStack.push({
+
+  /**
+   * 深拷贝样式 Map。
+   * ⚠️ 必须深拷贝：内层 Map 与 style 对象若共享引用，
+   * 后续 setSelectionStyles / clearSelectionStyles 会就地改写历史快照。
+   */
+  private _cloneStyles(source: StyleMap): StyleMap {
+    const clone: StyleMap = new Map()
+    for (const [lineIdx, lineStyles] of source.entries()) {
+      const lineClone = new Map<number, ICharStyle>()
+      for (const [charIdx, style] of lineStyles.entries()) {
+        lineClone.set(charIdx, { ...style })
+      }
+      clone.set(lineIdx, lineClone)
+    }
+    return clone
+  }
+
+  private _createSnapshot(kind: 'input' | 'other' = 'other'): IRichTextSnapshot {
+    return {
       text: String(this.text || ''),
-      styles: new Map(this._styles),
-      selection: [this.selectionStart, this.selectionEnd]
-    })
+      styles: this._cloneStyles(this._styles),
+      selection: [this.selectionStart, this.selectionEnd],
+      time: Date.now(),
+      kind
+    }
+  }
+
+  private _recordSnapshot(options?: { coalesce?: boolean }): void {
+    const coalesce = options?.coalesce ?? false
+    const last = this._undoStack[this._undoStack.length - 1]
+
+    // 连续键入合并：同一时间窗口内的连续输入只保留第一个快照
+    if (
+      coalesce &&
+      last &&
+      last.kind === 'input' &&
+      Date.now() - last.time < UNDO_COALESCE_MS
+    ) {
+      last.time = Date.now()
+      this._redoStack = []
+      return
+    }
+
+    this._undoStack.push(this._createSnapshot(coalesce ? 'input' : 'other'))
+    if (this._undoStack.length > UNDO_STACK_LIMIT) this._undoStack.shift()
     this._redoStack = []
   }
-  
+
+  private _restoreSnapshot(snapshot: IRichTextSnapshot): void {
+    // ⚠️ 先清掉 pending，否则 text setter 触发的 _applyPendingStyles 会覆盖恢复的样式
+    this._pendingLinearStyles = null
+    // 快照里的 2D 样式坐标是在快照文本的排版下生成的，
+    // 恢复同一文本会得到同样的分行，因此这里必须跳过“线性迁移”，否则会用旧分行错算。
+    this._skipStyleMigration = true
+
+    this.text = snapshot.text
+    this._styles = this._cloneStyles(snapshot.styles)
+    this._pendingLinearStyles = null
+
+    // 同步重建 graphemes / lines / metrics，保证下面的索引换算与光标定位正确
+    this._updateGraphemes()
+    this._measureText()
+    this._skipStyleMigration = false
+
+    const max = this._graphemes.length
+    this.selectionStart = Math.max(0, Math.min(snapshot.selection[0], max))
+    this.selectionEnd = Math.max(0, Math.min(snapshot.selection[1], max))
+    this._selectionAnchor = null
+    this._caretUpstream = false
+    this._goalX = null
+
+    if (this._hiddenTextarea) this._hiddenTextarea.value = snapshot.text
+
+    this.__layout.boxChanged || this.__layout.boxChange()
+    this._updateTextarea()
+    this.forceUpdate()
+    this.forceRender()
+  }
+
   public undo(): void {
     const snapshot = this._undoStack.pop()
     if (!snapshot) return
-    
-    this._redoStack.push({
-      text: String(this.text || ''),
-      styles: new Map(this._styles),
-      selection: [this.selectionStart, this.selectionEnd]
-    })
-    
-    this.text = snapshot.text
-    this._styles = snapshot.styles
-    this.selectionStart = snapshot.selection[0]
-    this.selectionEnd = snapshot.selection[1]
-    
-    this._updateTextarea()
-    this.forceUpdate()
-    this.forceRender()
+
+    this._redoStack.push(this._createSnapshot())
+    if (this._redoStack.length > UNDO_STACK_LIMIT) this._redoStack.shift()
+
+    this._restoreSnapshot(snapshot)
   }
-  
+
   public redo(): void {
     const snapshot = this._redoStack.pop()
     if (!snapshot) return
-    
-    this._undoStack.push({
-      text: String(this.text || ''),
-      styles: new Map(this._styles),
-      selection: [this.selectionStart, this.selectionEnd]
-    })
-    
-    this.text = snapshot.text
-    this._styles = snapshot.styles
-    this.selectionStart = snapshot.selection[0]
-    this.selectionEnd = snapshot.selection[1]
-    
-    this._updateTextarea()
-    this.forceUpdate()
-    this.forceRender()
+
+    this._undoStack.push(this._createSnapshot())
+    if (this._undoStack.length > UNDO_STACK_LIMIT) this._undoStack.shift()
+
+    this._restoreSnapshot(snapshot)
   }
   
   // ============ 公开 API ============
@@ -2823,10 +3220,8 @@ export class RichText extends UI {
       }
     }
 
-    // 重新测量和渲染
-    this._measureText()
-    this.forceUpdate()
-    this.forceRender()
+    // 重新分行 + 测量 + 渲染
+    this._relayout()
   }
 
   /**
@@ -2857,26 +3252,41 @@ export class RichText extends UI {
     if (styleObj.textDecoration !== undefined) this.textDecoration = styleObj.textDecoration
     if (styleObj.letterSpacing !== undefined) this.letterSpacing = styleObj.letterSpacing
 
-    // 遍历所有字符，只更新 styleObj 中指定的属性，保留其他样式
-    const len = this._graphemes.length
-    for (let i = 0; i < len; i++) {
-      const loc = this._linearToLocation(i)
-      
-      // 确保 Map 结构存在
-      if (!this._styles.has(loc.lineIndex)) {
-        this._styles.set(loc.lineIndex, new Map())
+    // 已同步到元素级属性的 key：清掉字符级覆盖即可，
+    // 否则每个字符都写满属性，之后修改元素级属性会完全失效（且序列化体积暴涨）。
+    const mirroredKeys = Object.keys(styleObj).filter(key => ELEMENT_MIRRORED_STYLE_KEYS.has(key))
+    const charOnlyEntries = Object.entries(styleObj).filter(
+      ([key, value]) => !ELEMENT_MIRRORED_STYLE_KEYS.has(key) && value !== undefined
+    )
+
+    for (const [lineIdx, lineStyles] of Array.from(this._styles.entries())) {
+      for (const [charIdx, style] of Array.from(lineStyles.entries())) {
+        const next: any = { ...style }
+        for (const key of mirroredKeys) delete next[key]
+        for (const [key, value] of charOnlyEntries) next[key] = value
+
+        if (Object.keys(next).length) lineStyles.set(charIdx, next)
+        else lineStyles.delete(charIdx)
       }
-      
-      // 获取现有样式，合并新样式
-      const existing = this._styles.get(loc.lineIndex)!.get(loc.charIndex) || {}
-      const merged = { ...existing, ...styleObj }
-      
-      this._styles.get(loc.lineIndex)!.set(loc.charIndex, merged)
+      if (!lineStyles.size) this._styles.delete(lineIdx)
     }
 
-    this._measureText()
-    this.forceUpdate()
-    this.forceRender()
+    // 仅字符级支持的属性（如 textBackgroundColor）需要逐字符写入
+    if (charOnlyEntries.length) {
+      const len = this._graphemes.length
+      for (let i = 0; i < len; i++) {
+        const loc = this._linearToLocation(i)
+        if (!this._styles.has(loc.lineIndex)) this._styles.set(loc.lineIndex, new Map())
+
+        const lineStyles = this._styles.get(loc.lineIndex)!
+        const existing = lineStyles.get(loc.charIndex) || {}
+        const next: any = { ...existing }
+        for (const [key, value] of charOnlyEntries) next[key] = value
+        lineStyles.set(loc.charIndex, next)
+      }
+    }
+
+    this._relayout()
   }
 
   /**
@@ -2885,42 +3295,72 @@ export class RichText extends UI {
   public clearFullTextStyles(): void {
     this._recordSnapshot()
     this._styles.clear()
-    this._measureText()
-    this.forceUpdate()
-    this.forceRender()
+    this._relayout()
   }
   
   /**
    * 插入文本
    */
   public insertText(text: string, position?: number): void {
-    const pos = position ?? this.selectionStart
-    
+    const normalized = text.replace(/\r\n?/g, '\n')
+    const pos = Math.max(0, Math.min(position ?? this.selectionStart, this._graphemes.length))
+    // 显式传入 position 时不应吞掉 position 到 selectionEnd 之间的内容
+    const replaceEnd = position === undefined
+      ? Math.max(pos, this.selectionEnd)
+      : pos
+    const inserted = graphemeSplit(normalized)
+
     if (!this._hiddenTextarea) {
       this._recordSnapshot()
       const before = this._graphemes.slice(0, pos)
-      const after = this._graphemes.slice(this.selectionEnd)
-      this.text = [...before, ...graphemeSplit(text), ...after].join('')
-      this.selectionStart = this.selectionEnd = pos + graphemeSplit(text).length
+      const after = this._graphemes.slice(replaceEnd)
+
+      this._shiftStylesBeforeTextChange(pos, replaceEnd - pos, inserted.length)
+      this.text = [...before, ...inserted, ...after].join('')
+      this.selectionStart = this.selectionEnd = pos + inserted.length
+      this._caretUpstream = false
+      this._goalX = null
+      this.__layout.boxChanged || this.__layout.boxChange()
       this.forceUpdate()
       this.forceRender()
     } else {
       const ta = this._hiddenTextarea
       const codeUnitPos = this._graphemeIndexToCodeUnit(pos)
-      const codeUnitEnd = this._graphemeIndexToCodeUnit(this.selectionEnd)
-      ta.value = ta.value.slice(0, codeUnitPos) + text + ta.value.slice(codeUnitEnd)
-      const newCodeUnitPos = codeUnitPos + text.length
+      const codeUnitEnd = this._graphemeIndexToCodeUnit(replaceEnd)
+      ta.value = ta.value.slice(0, codeUnitPos) + normalized + ta.value.slice(codeUnitEnd)
+      const newCodeUnitPos = codeUnitPos + normalized.length
       ta.selectionStart = ta.selectionEnd = newCodeUnitPos
-      this._onInput()
+      // 组合输入期间也要生效，因此强制同步
+      this._onInput(true)
     }
   }
-  
+
   /**
    * 删除选区
    */
   public deleteSelection(): void {
     if (this.selectionStart === this.selectionEnd) return
-    this.insertText('', this.selectionStart)
+    const start = this.selectionStart
+    const end = this.selectionEnd
+
+    if (!this._hiddenTextarea) {
+      this._recordSnapshot()
+      this._shiftStylesBeforeTextChange(start, end - start, 0)
+      this.text = [...this._graphemes.slice(0, start), ...this._graphemes.slice(end)].join('')
+      this.selectionStart = this.selectionEnd = start
+      this._caretUpstream = false
+      this._goalX = null
+      this.__layout.boxChanged || this.__layout.boxChange()
+      this.forceUpdate()
+      this.forceRender()
+    } else {
+      const ta = this._hiddenTextarea
+      const codeUnitStart = this._graphemeIndexToCodeUnit(start)
+      const codeUnitEnd = this._graphemeIndexToCodeUnit(end)
+      ta.value = ta.value.slice(0, codeUnitStart) + ta.value.slice(codeUnitEnd)
+      ta.selectionStart = ta.selectionEnd = codeUnitStart
+      this._onInput(true)
+    }
   }
   
   // ============ JSON 序列化 ============
@@ -2991,6 +3431,15 @@ export class RichText extends UI {
   }
   
   /**
+   * 样式的稳定字符串标识（key 排序，避免属性顺序不同导致无法合并 range）
+   */
+  private _styleKey(style: ICharStyle | undefined): string {
+    if (!style) return ''
+    const keys = Object.keys(style).filter(key => (style as any)[key] !== undefined).sort()
+    return keys.map(key => `${key}:${stableStringify((style as any)[key])}`).join('|')
+  }
+
+  /**
    * Index → Range 转换（导出时，压缩格式）
    */
   private _compressToStyleRanges(): IStyleRange[] {
@@ -3020,7 +3469,7 @@ export class RichText extends UI {
       
       // 检查是否可以合并（相邻且样式相同）
       const isAdjacent = index === lastIndex + 1
-      const isSameStyle = JSON.stringify(style) === JSON.stringify(currentStyle)
+      const isSameStyle = this._styleKey(style) === this._styleKey(currentStyle)
       
       if (isAdjacent && isSameStyle) {
         // 继续当前 range
@@ -3051,6 +3500,27 @@ export class RichText extends UI {
     return ranges
   }
   
+  /**
+   * 销毁：清理隐藏 textarea、定时器、离屏 canvas，避免 DOM / GPU 内存泄漏
+   */
+  public destroy(): void {
+    this._stopCursorBlink()
+    this._destroyHiddenTextarea()
+    EditingManager.clearActive(this)
+    this.isEditing = false
+
+    this._offscreenCanvas = null
+    this._shadowCanvas = null
+    this._shadowCtx = null
+    this._undoStack = []
+    this._redoStack = []
+    this._styles.clear()
+    this._pendingLinearStyles = null
+    this._lineMetrics = []
+
+    super.destroy()
+  }
+
   /**
    * 重写 toJSON，使用 Range-based 格式（兼容 Figma）
    */

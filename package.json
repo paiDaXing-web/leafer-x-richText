@@ -43,11 +43,11 @@
     "access": "public"
   },
   "peerDependencies": {
-    "@leafer-in/editor": "^2.0.0",
-    "leafer-ui": "2.0.0"
+    "@leafer-in/editor": "^2.2.9",
+    "leafer-ui": "^2.2.9"
   },
   "dependencies": {
-    "@leafer-in/text-editor": "^2.0.0",
+    "@leafer-in/text-editor": "^2.2.9",
     "import": "^0.0.6"
   },
   "devDependencies": {

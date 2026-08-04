@@ -12,7 +12,8 @@ export {
   FONT_WEIGHT_STRING_VALUES,
   resolveFontWeightForCanvas,
   numericFontWeightToNamed,
-  fontWeightToPanelValue
+  fontWeightToPanelValue,
+  graphemeSplit
 } from './utils'
 
 import { Plugin } from 'leafer-ui'

@@ -48,9 +48,17 @@ export const RICHTEXT_DEFAULTS = {
   cursorWidth: 2,
   cursorDelay: 300,
   cursorBlinkSpeed: 0.02,
+  /** 光标闪烁间隔（ms），定时切换显隐，避免逐帧重绘 */
+  cursorBlinkInterval: 530,
   selectionColor: 'rgba(17, 119, 255, 0.3)'
 }
 
 // 单词边界正则
 export const RE_WORD_BOUNDARY = /[\s\u200B]/
 export const RE_NON_WORD = /[^\w\u4e00-\u9fa5]/
+
+// 标点（含全角），用于 Ctrl+方向键 / 双击选词的词边界判定
+export const RE_PUNCTUATION = /[!-/:-@[-`{-~\u2010-\u205e\u3001-\u303f\uff01-\uff65]/
+
+// CJK 表意文字、假名、韩文：逐字成词
+export const RE_CJK = /[\u2e80-\u303e\u3041-\u33ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]|[\ud840-\ud868][\udc00-\udfff]/

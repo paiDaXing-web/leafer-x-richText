@@ -92,17 +92,75 @@ export function fontWeightToPanelValue(
 /**
  * 将字符串分割为 grapheme 数组（处理表情等复杂字符）
  */
+let _graphemeSegmenter: any | null | undefined = undefined
+
+function getGraphemeSegmenter(): any | null {
+  if (_graphemeSegmenter !== undefined) return _graphemeSegmenter
+  if (typeof Intl !== 'undefined' && (Intl as any).Segmenter) {
+    try {
+      _graphemeSegmenter = new (Intl as any).Segmenter(undefined, { granularity: 'grapheme' })
+    } catch (_err) {
+      _graphemeSegmenter = null
+    }
+  } else {
+    _graphemeSegmenter = null
+  }
+  return _graphemeSegmenter
+}
+
 export function graphemeSplit(text: string): string[] {
   if (!text) return []
-  
+
   // 使用 Intl.Segmenter (现代浏览器) 或 fallback
-  if (typeof Intl !== 'undefined' && (Intl as any).Segmenter) {
-    const segmenter = new (Intl as any).Segmenter('en', { granularity: 'grapheme' })
+  const segmenter = getGraphemeSegmenter()
+  if (segmenter) {
     return Array.from(segmenter.segment(text), (s: any) => s.segment)
   }
-  
-  // Fallback: 简单分割
-  return Array.from(text)
+
+  // Fallback: 按 code point 分割（无法正确处理 ZWJ / 变体选择符等组合序列）
+  return splitByCodePointWithCombining(text)
+}
+
+/**
+ * Fallback 分割：在 code point 基础上把组合记号、变体选择符、ZWJ 序列、
+ * 肤色修饰符、区域指示符（国旗）合并进前一个 grapheme。
+ */
+function splitByCodePointWithCombining(text: string): string[] {
+  const points = Array.from(text)
+  const result: string[] = []
+  let lastCp = 0
+  let lastLength = 0
+
+  const isCombining = (cp: number) =>
+    (cp >= 0x0300 && cp <= 0x036f) || // 组合附加符号
+    (cp >= 0x1ab0 && cp <= 0x1aff) ||
+    (cp >= 0x20d0 && cp <= 0x20ff) ||
+    (cp >= 0xfe00 && cp <= 0xfe0f) || // 变体选择符
+    (cp >= 0xfe20 && cp <= 0xfe2f) ||
+    cp === 0x200d || // ZWJ
+    (cp >= 0x1f3fb && cp <= 0x1f3ff) // 肤色修饰符
+
+  const isRegionalIndicator = (cp: number) => cp >= 0x1f1e6 && cp <= 0x1f1ff
+
+  for (const point of points) {
+    const cp = point.codePointAt(0)!
+    const merge =
+      result.length > 0 &&
+      (isCombining(cp) ||
+        lastCp === 0x200d ||
+        (isRegionalIndicator(cp) && isRegionalIndicator(lastCp) && lastLength === 1))
+
+    if (merge) {
+      result[result.length - 1] += point
+      lastLength++
+    } else {
+      result.push(point)
+      lastLength = 1
+    }
+    lastCp = cp
+  }
+
+  return result
 }
 
 const GENERIC_FONT_FAMILIES = new Set([
@@ -187,8 +245,21 @@ export function buildFontString(
 }
 
 /**
- * 测量文本宽度
+ * 测量文本宽度（带缓存）
+ * 缓存 key = font + '\u0000' + text，避免长文本布局时重复 measureText。
  */
+const MEASURE_CACHE_LIMIT = 20000
+const measureCache = new Map<string, number>()
+
+export function clearMeasureCache(): void {
+  measureCache.clear()
+}
+
+// 字体异步加载完成后，之前用 fallback 字体测出的宽度会失效，需要清空缓存
+if (typeof document !== 'undefined' && (document as any).fonts?.addEventListener) {
+  ;(document as any).fonts.addEventListener('loadingdone', () => clearMeasureCache())
+}
+
 export function measureTextWidth(
   ctx: CanvasRenderingContext2D,
   text: string,
@@ -197,6 +268,18 @@ export function measureTextWidth(
   fontWeight: string | number | undefined = 'normal',
   italic: boolean = false
 ): number {
-  ctx.font = buildFontString(fontSize, fontFamily, fontWeight, italic)
-  return ctx.measureText(text).width
+  const font = buildFontString(fontSize, fontFamily, fontWeight, italic)
+  const key = `${font}\u0000${text}`
+
+  const cached = measureCache.get(key)
+  if (cached !== undefined) return cached
+
+  if (ctx.font !== font) ctx.font = font
+  const width = ctx.measureText(text).width
+
+  // 超出上限时整体清空（简单的 FIFO 替代，避免无界增长）
+  if (measureCache.size >= MEASURE_CACHE_LIMIT) measureCache.clear()
+  measureCache.set(key, width)
+
+  return width
 }

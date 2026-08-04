@@ -1,8 +1,8 @@
 // 主入口 - RichText Demo
-import { App } from 'leafer-ui'
+import { App, Text } from 'leafer-ui'
 import { EditorEvent, InnerEditorEvent } from '@leafer-in/editor'
-import { RichText, fontWeightToPanelValue } from './richtext'
-import type { ICharStyle, IFontWeightString } from './richtext'
+import { RichText, fontWeightToPanelValue, graphemeSplit } from './richtext'
+import type { ICharStyle, IFontWeightString, IRichTextInputData, IStyleRange } from './richtext'
 // RichTextEditor 会在 import richtext 时自动注册
 
 // 创建应用（启用编辑器）
@@ -823,3 +823,384 @@ function updateSelectionInfo() {
 
 // 定时更新选区信息
 setInterval(updateSelectionInfo, 100)
+
+// ============================================================
+// 富文本边界 Case 测试用例集
+// 每个用例都可双击进入编辑，用于验证对齐 / 光标 / 选区 / 字间距 / 换行等
+// ============================================================
+
+interface ITestCase {
+  title: string
+  hint: string
+  data: IRichTextInputData
+}
+
+/** 子串 → grapheme 索引区间（styleRanges 用的是 grapheme 索引） */
+function styleRangeOf(text: string, sub: string, style: Partial<ICharStyle>, occurrence = 0): IStyleRange {
+  let idx = -1
+  for (let i = 0; i <= occurrence; i++) idx = text.indexOf(sub, idx + 1)
+  const start = idx < 0 ? 0 : graphemeSplit(text.slice(0, idx)).length
+  return { start, end: start + graphemeSplit(sub).length, ...style } as IStyleRange
+}
+
+const CASE_BASE: Partial<IRichTextInputData> = {
+  fontSize: 18,
+  fill: '#333',
+  editable: true,
+  padding: 10
+}
+
+function buildTestCases(): ITestCase[] {
+  const cases: ITestCase[] = []
+
+  // 1. 混合字号：行盒高度 / 基线 / 光标高度
+  {
+    const text = 'Ag 48px 与 12px 混排，基线应对齐 Ag'
+    cases.push({
+      title: '1. 混合字号 · 行盒与基线',
+      hint: '大小字号应共享基线；行高应由行内最大字号决定；光标高度跟随行盒',
+      data: {
+        ...CASE_BASE,
+        text,
+        autoWidth: true,
+        autoHeight: true,
+        lineHeight: { type: 'percent', value: 1.5 },
+        styleRanges: [
+          styleRangeOf(text, 'Ag', { fontSize: 48, fontWeight: 'bold', fill: '#ff4d4f' }, 0),
+          styleRangeOf(text, '12px', { fontSize: 12, fill: '#1890ff' }),
+          styleRangeOf(text, 'Ag', { fontSize: 36, italic: true, fill: '#52c41a' }, 1)
+        ]
+      }
+    })
+  }
+
+  // 2. autoWidth 多行居中 / 右对齐
+  cases.push({
+    title: '2. autoWidth 多行 · 居中对齐',
+    hint: '自动宽度下多行也应按最长行居中（旧版本此处对齐完全失效）',
+    data: {
+      ...CASE_BASE,
+      text: '短行\n这是最长的一行文本内容\n中等长度行\n末行',
+      autoWidth: true,
+      autoHeight: true,
+      textAlign: 'center'
+    }
+  })
+
+  cases.push({
+    title: '3. autoWidth 多行 · 右对齐 + 字间距',
+    hint: '右对齐时行末不应多出一个 letterSpacing 的空隙',
+    data: {
+      ...CASE_BASE,
+      text: 'IIII\n右对齐检查右边缘\nWWWWWW',
+      autoWidth: true,
+      autoHeight: true,
+      textAlign: 'right',
+      letterSpacing: 6
+    }
+  })
+
+  // 4. 固定宽度居中 + 空行：空行光标/选区位置
+  cases.push({
+    title: '4. 固定宽度居中 · 空行光标',
+    hint: '空行（第 2、4 行）的光标与选区应居中，而不是贴最左侧',
+    data: {
+      ...CASE_BASE,
+      text: '第一行\n\n第三行（上下各有空行）\n\n第五行',
+      width: 420,
+      autoWidth: false,
+      autoHeight: true,
+      textAlign: 'center'
+    }
+  })
+
+  // 5. 两端对齐 + CJK 软换行
+  cases.push({
+    title: '5. 两端对齐 · CJK 软换行',
+    hint: '两端对齐不应超出右边界；闭合标点（，。）不应出现在行首；段末行不拉伸',
+    data: {
+      ...CASE_BASE,
+      text: '两端对齐用于检查右边界是否溢出，闭合标点不能出现在行首，例如逗号、句号、右括号）等等，最后一行不应被强制拉伸。',
+      width: 420,
+      autoWidth: false,
+      autoHeight: true,
+      textAlign: 'justify',
+      letterSpacing: 1
+    }
+  })
+
+  // 6. 段落缩进 + 段间距
+  cases.push({
+    title: '6. 段落缩进 + 段间距',
+    hint: '缩进只作用于段落首行，软换行续行不缩进；段间距只在段首行之前',
+    data: {
+      ...CASE_BASE,
+      text: '第一段落文字比较长，需要发生软换行才能看出续行是否被错误地二次缩进。\n第二段落。\n第三段落同样比较长，用于确认段间距只加在段首行之前而不是每一行。',
+      width: 420,
+      autoWidth: false,
+      autoHeight: true,
+      paraIndent: 32,
+      paraSpacing: 16
+    }
+  })
+
+  // 7. 混合字号软换行：换行位置必须按真实字号
+  {
+    const text = '这里有一段很大的字号 BIGBIG 后面继续跟随普通字号的文字用于验证换行位置是否按真实字号计算'
+    cases.push({
+      title: '7. 混合字号软换行位置',
+      hint: '大字号部分应参与换行宽度计算，不应溢出右边界',
+      data: {
+        ...CASE_BASE,
+        text,
+        width: 420,
+        autoWidth: false,
+        autoHeight: true,
+        styleRanges: [styleRangeOf(text, 'BIGBIG', { fontSize: 40, fontWeight: 'bold', fill: '#722ed1' })]
+      }
+    })
+  }
+
+  // 8. textCase：测量与绘制必须一致
+  {
+    const text = 'upper case test / title case test'
+    cases.push({
+      title: '8. textCase · upper / title',
+      hint: 'upper 不应字符重叠（测量与绘制同字形）；title 只大写词首',
+      data: {
+        ...CASE_BASE,
+        text,
+        autoWidth: true,
+        autoHeight: true,
+        styleRanges: [
+          styleRangeOf(text, 'upper case test', { textCase: 'upper', fill: '#fa541c' }),
+          styleRangeOf(text, 'title case test', { textCase: 'title', fill: '#13c2c2' })
+        ]
+      }
+    })
+  }
+
+  // 9. 装饰线 + 大字间距：不应断线
+  {
+    const text = '下划线连续性检查 删除线连续性检查'
+    cases.push({
+      title: '9. 装饰线 + 大字间距',
+      hint: '字间距处装饰线应连续不断线；线宽随字号缩放',
+      data: {
+        ...CASE_BASE,
+        text,
+        autoWidth: true,
+        autoHeight: true,
+        letterSpacing: 8,
+        styleRanges: [
+          styleRangeOf(text, '下划线连续性检查', { textDecoration: 'under', fontSize: 28 }),
+          styleRangeOf(text, '删除线连续性检查', { textDecoration: 'delete', fill: '#eb2f96' })
+        ]
+      }
+    })
+  }
+
+  // 10. Emoji / 组合字符 / 国旗
+  cases.push({
+    title: '10. Emoji · 组合字符 · 国旗',
+    hint: '左右方向键应整体跳过 emoji；ZWJ 家族、肤色修饰符、国旗不应被拆开',
+    data: {
+      ...CASE_BASE,
+      text: '👨‍👩‍👧‍👦 家族 👍🏽 肤色 🇨🇳🇯🇵 国旗 é 组合 ❤️ 变体',
+      autoWidth: true,
+      autoHeight: true,
+      fontSize: 24
+    }
+  })
+
+  // 11. 固定宽高 + 垂直居中
+  cases.push({
+    title: '11. 固定宽高 · 垂直居中',
+    hint: 'verticalAlign 需要 autoHeight=false；点击顶部/底部空白时光标定位应合理',
+    data: {
+      ...CASE_BASE,
+      text: '垂直居中\n第二行',
+      width: 420,
+      height: 160,
+      autoWidth: false,
+      autoHeight: false,
+      textAlign: 'center',
+      verticalAlign: 'middle'
+    }
+  })
+
+  // 12. textOverflow 省略符
+  cases.push({
+    title: '12. textOverflow · 省略符',
+    hint: '省略符位置应按字号与 padding 计算（旧版硬编码 width-30 / height-5）',
+    data: {
+      ...CASE_BASE,
+      text: '内容超出固定宽高时会被裁剪，右下角绘制自定义省略符。这里再补一些文字确保一定溢出。',
+      width: 420,
+      height: 90,
+      autoWidth: false,
+      autoHeight: false,
+      textOverflow: '...'
+    }
+  })
+
+  // 13. 结尾换行符 / 连续换行
+  cases.push({
+    title: '13. 结尾换行 + 连续空行',
+    hint: '末尾空行应可定位光标；连续空行不应错乱段首缩进',
+    data: {
+      ...CASE_BASE,
+      text: '行1\n\n\n行4（后面还有一个空行）\n',
+      width: 420,
+      autoWidth: false,
+      autoHeight: true
+    }
+  })
+
+  // 14. 描边 + 渐变 + 阴影
+  {
+    const text = '描边 渐变 外阴影 内阴影'
+    cases.push({
+      title: '14. 描边 / 渐变 / 阴影',
+      hint: '阴影不受裁剪影响；描边 inside/outside 表现不同',
+      data: {
+        ...CASE_BASE,
+        text,
+        autoWidth: true,
+        autoHeight: true,
+        fontSize: 34,
+        fontWeight: 'bold',
+        styleRanges: [
+          styleRangeOf(text, '描边', {
+            stroke: { type: 'solid', color: '#000' },
+            strokeWidth: 3,
+            strokeAlign: 'outside',
+            fill: '#fff'
+          }),
+          styleRangeOf(text, '渐变', {
+            fill: {
+              type: 'linear',
+              from: 'left',
+              to: 'right',
+              stops: [
+                { offset: 0, color: '#ff4d4f' },
+                { offset: 1, color: '#52c41a' }
+              ]
+            } as any
+          }),
+          styleRangeOf(text, '外阴影', {
+            shadow: { color: '#00000066', blur: 6, x: 3, y: 3, spread: 0 }
+          } as any),
+          styleRangeOf(text, '内阴影', {
+            fill: '#ffa940',
+            innerShadow: { color: '#00000099', blur: 4, x: 2, y: 2, spread: 0 }
+          } as any)
+        ]
+      }
+    })
+  }
+
+  // 15. 空文本
+  cases.push({
+    title: '15. 空文本',
+    hint: '空文本双击进入编辑应能看到闪烁光标',
+    data: {
+      ...CASE_BASE,
+      text: '',
+      width: 260,
+      autoWidth: false,
+      autoHeight: true
+    }
+  })
+
+  // 16. textWrap: none + 超长单行
+  cases.push({
+    title: '16. textWrap none · 超长单行',
+    hint: '不换行时溢出显示；点击行尾右侧空白光标应停在行尾',
+    data: {
+      ...CASE_BASE,
+      text: '这一行很长且设置了 textWrap: none 因此不会自动换行',
+      width: 300,
+      autoWidth: false,
+      autoHeight: true,
+      textWrap: 'none'
+    }
+  })
+
+  // 17. 撤销 / 重做验证
+  cases.push({
+    title: '17. 撤销 / 重做（Ctrl+Z / Ctrl+Shift+Z）',
+    hint: '选中局部改字号后 Ctrl+Z 应能撤销样式；连续键入应合并为一步',
+    data: {
+      ...CASE_BASE,
+      text: '选中这几个字改字号，然后按 Ctrl+Z 撤销',
+      width: 420,
+      autoWidth: false,
+      autoHeight: true
+    }
+  })
+
+  return cases
+}
+
+function mountTestCases(): void {
+  const cases = buildTestCases()
+  const COLUMNS = 3
+  const COLUMN_WIDTH = 520
+  const START_X = 100
+  const START_Y = 820
+  const GAP_Y = 28
+
+  const created: Array<{ label: Text; rt: RichText; col: number }> = []
+
+  cases.forEach((testCase, index) => {
+    const col = index % COLUMNS
+
+    const label = new Text({
+      text: `${testCase.title}\n${testCase.hint}`,
+      fontSize: 12,
+      lineHeight: 18,
+      fill: '#8c8c8c',
+      width: COLUMN_WIDTH - 40,
+      textWrap: 'normal'
+    })
+
+    const rt = new RichText({
+      ...testCase.data,
+      onEditingEntered: () => updateSelectionInfo(),
+      onEditingExited: () => updateSelectionInfo()
+    })
+
+    app.tree.add(label)
+    app.tree.add(rt)
+    created.push({ label, rt, col })
+  })
+
+  // 需要真实 boxBounds 才能按列纵向排布
+  const relayout = () => {
+    ;(app.tree as any).updateLayout?.()
+
+    const columnY = new Array(COLUMNS).fill(START_Y)
+
+    for (const { label, rt, col } of created) {
+      const x = START_X + col * COLUMN_WIDTH
+
+      label.x = x
+      label.y = columnY[col]
+      columnY[col] += (label.__layout?.boxBounds?.height || 36) + 6
+
+      rt.x = x
+      rt.y = columnY[col]
+      columnY[col] += Math.max(rt.__layout?.boxBounds?.height || 40, 40) + GAP_Y
+    }
+  }
+
+  relayout()
+  // 字体/首次布局完成后再排一次，避免高度取到默认值
+  setTimeout(relayout, 300)
+
+  console.log(`🧪 已挂载 ${created.length} 个富文本测试用例（画布 y≥${START_Y} 区域，共 ${COLUMNS} 列）`)
+  console.table(cases.map((c, i) => ({ '#': i + 1, 用例: c.title, 关注点: c.hint })))
+}
+
+mountTestCases()
