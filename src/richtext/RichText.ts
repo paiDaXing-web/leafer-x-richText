@@ -107,9 +107,6 @@ export class RichText extends UI {
   @boundsType(RICHTEXT_DEFAULTS.strokeAlign)
   declare public strokeAlign: 'inside' | 'center' | 'outside'
   
-  @boundsType(RICHTEXT_DEFAULTS.strokeWidthFixed)
-  declare public strokeWidthFixed: boolean
-  
   @boundsType(RICHTEXT_DEFAULTS.strokeCap)
   declare public strokeCap: 'none' | 'round' | 'square'
   
@@ -314,6 +311,8 @@ export class RichText extends UI {
     // 绑定事件
     this._bindEvents()
     
+    this.editConfig = { lockRatio: 'corner', ...this.editConfig }
+
     // 与 Leafer Text 一致：确保首次渲染时 renderBounds 被正确计算
     this.__layout.renderChanged || this.__layout.renderChange()
   }
@@ -374,11 +373,78 @@ export class RichText extends UI {
     }
   }
 
-  // 当用户拖拽改变尺寸时，自动尺寸应切换为固定尺寸
   __scaleResize(scaleX: number, scaleY: number): void {
-    if (this.autoWidth && scaleX !== 1) this.autoWidth = false
-    if (this.autoHeight && scaleY !== 1) this.autoHeight = false
+    const editor =
+      (this as any).app?.editor ??
+      (this.leafer as any)?.app?.editor ??
+      (this.leafer as any)?.editor
+    const direction = editor?.dragPoint?.direction
+    const isHorizontalSide =
+      direction === 3 || direction === 7 ||
+      direction === 'right' || direction === 'left'
+    const isVerticalSide =
+      direction === 1 || direction === 5 ||
+      direction === 'top' || direction === 'bottom'
+    const isCorner =
+      direction === 0 || direction === 2 || direction === 4 || direction === 6 ||
+      direction === 'top-left' || direction === 'top-right' ||
+      direction === 'bottom-right' || direction === 'bottom-left'
+    const hasDirection = direction !== undefined && direction !== null
+    const epsilon = 1e-6
+    const widthChanged = Math.abs(scaleX - 1) > epsilon
+    const heightChanged = Math.abs(scaleY - 1) > epsilon
+
+    if (isCorner) {
+      this._scaleResizeFontSize(Math.abs(scaleX))
+      return
+    }
+
+    if (isHorizontalSide) {
+      this.autoWidth = false
+      this.autoHeight = true
+    } else if (isVerticalSide) {
+      this.autoHeight = false
+    } else if (hasDirection) {
+      this.autoWidth = false
+      this.autoHeight = false
+    } else {
+      if (widthChanged) this.autoWidth = false
+      if (heightChanged) this.autoHeight = false
+      if (widthChanged && !heightChanged) this.autoHeight = true
+    }
+
     ;(UI as any).prototype.__scaleResize.call(this, scaleX, scaleY)
+  }
+
+  private _scaleResizeFontSize(scale: number): void {
+    if (!Number.isFinite(scale) || scale <= 0 || Math.abs(scale - 1) < 1e-6) return
+
+    const linearStyles = this._convertStylesToLinear()
+    for (const [index, style] of linearStyles) {
+      const resized = { ...style }
+      if (typeof resized.fontSize === 'number') resized.fontSize *= scale
+      resized.letterSpacing = this._scalePixelUnit(resized.letterSpacing, scale)
+      linearStyles.set(index, resized)
+    }
+    this._pendingLinearStyles = linearStyles.size ? linearStyles : null
+
+    this.fontSize *= scale
+    this.padding = Array.isArray(this.padding)
+      ? this.padding.map(value => value * scale)
+      : this.padding * scale
+    this.lineHeight = this._scalePixelUnit(this.lineHeight, scale)!
+    this.letterSpacing = this._scalePixelUnit(this.letterSpacing, scale)!
+
+    if (!this.autoWidth) this.width = Math.abs(this.width * scale)
+    if (!this.autoHeight) this.height = Math.abs(this.height * scale)
+
+    this._relayout()
+  }
+
+  private _scalePixelUnit(value: number | IUnitData | undefined, scale: number): number | IUnitData | undefined {
+    if (typeof value === 'number') return value * scale
+    if (value?.type === 'px') return { ...value, value: value.value * scale }
+    return value
   }
 
   /**

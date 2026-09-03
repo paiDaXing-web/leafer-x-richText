@@ -12,7 +12,8 @@ import type {
   IOverflow,
   ITextAlign,
   IVerticalAlign,
-  IFill
+  IFill,
+  IScaleFixed
 } from 'leafer-ui'
 
 /**
@@ -55,7 +56,7 @@ export interface ICharStyle {
   stroke?: any
   strokeWidth?: number
   strokeAlign?: 'inside' | 'center' | 'outside'
-  strokeWidthFixed?: boolean
+  strokeWidthFixed?: IScaleFixed
   strokeCap?: 'none' | 'round' | 'square'
   strokeJoin?: 'miter' | 'bevel' | 'round'
   dashPattern?: number[]
@@ -130,7 +131,7 @@ export interface IRichTextInputData extends IUIInputData {
   stroke?: any
   strokeWidth?: number
   strokeAlign?: 'inside' | 'center' | 'outside'
-  strokeWidthFixed?: boolean
+  strokeWidthFixed?: IScaleFixed
   strokeCap?: 'none' | 'round' | 'square'
   strokeJoin?: 'miter' | 'bevel' | 'round'
   dashPattern?: number[]
@@ -199,7 +200,7 @@ export interface IRichTextData extends Omit<IUIData, 'fill' | 'stroke' | 'letter
   stroke?: any
   strokeWidth?: number
   strokeAlign?: 'inside' | 'center' | 'outside'
-  strokeWidthFixed?: boolean
+  strokeWidthFixed?: IScaleFixed
   strokeCap?: 'none' | 'round' | 'square'
   strokeJoin?: 'miter' | 'bevel' | 'round'
   dashPattern?: number[]
@@ -265,7 +266,7 @@ export interface IStyleRange {
   stroke?: any
   strokeWidth?: number
   strokeAlign?: 'inside' | 'center' | 'outside'
-  strokeWidthFixed?: boolean
+  strokeWidthFixed?: IScaleFixed
   strokeCap?: 'none' | 'round' | 'square'
   strokeJoin?: 'miter' | 'bevel' | 'round'
   dashPattern?: number[]
