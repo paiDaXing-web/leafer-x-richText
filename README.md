@@ -2,6 +2,8 @@
 
 Leafer 富文本插件：支持按字符设置样式的可编辑文本元素，行为类似 Fabric.js IText，完整支持 Leafer 文本样式规范，导出格式兼容 Figma 的 `styleRanges`。
 
+![RichText Demo 预览](./docs/demo-preview.png)
+
 ## 特性
 
 ### 核心功能

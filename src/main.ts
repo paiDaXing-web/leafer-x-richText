@@ -1,16 +1,17 @@
 // 主入口 - RichText Demo
 import { App, Text } from 'leafer-ui'
 import { EditorEvent, InnerEditorEvent } from '@leafer-in/editor'
+import '@leafer-in/viewport' // 启用画布平移/缩放
 import { RichText, fontWeightToPanelValue, graphemeSplit } from './richtext'
 import type { ICharStyle, IFontWeightString, IRichTextInputData, IStyleRange } from './richtext'
 // RichTextEditor 会在 import richtext 时自动注册
 
-// 创建应用（启用编辑器）
+// 创建应用（启用编辑器 + design 视口：滚轮/触控板平移缩放，空格/中键拖拽平移）
 const app = new App({
   view: document.getElementById('canvas')!,
   width: window.innerWidth - 300,
   height: window.innerHeight,
-  tree: {},
+  tree: { type: 'design' },
   editor: {}  // 启用编辑器
 })
 
